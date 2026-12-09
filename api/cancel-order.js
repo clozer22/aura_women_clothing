@@ -23,7 +23,10 @@ export default async function handler(req, res) {
   try {
     ensureServerEnv();
     const authHeader = req.headers.authorization || req.headers.Authorization || '';
-    const hasServiceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+    const hasServiceRole = Boolean(
+      process.env.SUPABASE_SERVICE_ROLE_KEY &&
+      !process.env.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_')
+    );
     const customHeaders = !hasServiceRole && authHeader ? { Authorization: authHeader } : {};
 
     const supabase = getSupabaseServerClient(null, customHeaders);
@@ -60,21 +63,12 @@ export default async function handler(req, res) {
           if (userData?.user) {
             authUser = userData.user;
             const userEmail = (authUser.email || '').toLowerCase();
-            if (
-              userEmail.endsWith('@superadmin.com') ||
-              userEmail.endsWith('@aura.com') ||
-              userEmail.endsWith('@admin.com') ||
-              userEmail === 'markjosephaballe1@gmail.com'
-            ) {
-              isAdmin = true;
-            } else {
-              const { data: adminProf } = await supabase
-                .from('admin_profiles')
-                .select('id, is_active')
-                .eq('email', userEmail)
-                .maybeSingle();
-              if (adminProf?.is_active) isAdmin = true;
-            }
+            const { data: adminProf } = await supabase
+              .from('admin_profiles')
+              .select('id, is_active')
+              .or(`id.eq.${authUser.id},email.ilike.${userEmail}`)
+              .maybeSingle();
+            if (adminProf?.is_active === true) isAdmin = true;
           }
         } catch (_) {}
       }
@@ -100,11 +94,16 @@ export default async function handler(req, res) {
       }
     }
 
-    // 3. Status eligibility check: only allow cancellation if order is awaiting shipment
+    // 3. Status eligibility check: only allow cancellation BEFORE the order is arranged for J&T collection
     const currentStatus = (order.status || '').toUpperCase();
-    const cancellableStatuses = isAdmin
-      ? ['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION']
-      : ['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT'];
+    const cancellableStatuses = ['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT'];
+
+    if (order.arranged_for_collection === true || currentStatus === 'AWAITING_COLLECTION') {
+      return res.status(400).json({
+        success: false,
+        error: 'Order has already been arranged for J&T Express collection and can no longer be cancelled manually. Status updates are now managed by J&T Express.',
+      });
+    }
 
     if (!cancellableStatuses.includes(currentStatus)) {
       if (['SHIPPED', 'TO_DELIVER', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(currentStatus)) {

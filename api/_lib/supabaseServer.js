@@ -75,25 +75,18 @@ export async function verifyAdminSession(req, supabase) {
   const user = userData.user;
   const userEmail = (user.email || '').toLowerCase().trim();
 
-  const isHardcodedAdmin =
-    userEmail.endsWith('@superadmin.com') ||
-    userEmail.endsWith('@aura.com') ||
-    userEmail.endsWith('@admin.com') ||
-    userEmail === 'markjosephaballe1@gmail.com';
-
-  if (isHardcodedAdmin) {
-    return { isAuthorized: true, user, email: userEmail, isAdmin: true };
-  }
-
   const { data: adminProf } = await supabase
     .from('admin_profiles')
     .select('id, is_active, role')
-    .eq('email', userEmail)
+    .or(`id.eq.${user.id},email.ilike.${userEmail}`)
     .maybeSingle();
 
-  if (adminProf?.is_active) {
+  if (adminProf?.is_active === true) {
     return { isAuthorized: true, user, email: userEmail, isAdmin: true, role: adminProf.role };
   }
+
+  return { isAuthorized: false, user, email: userEmail, error: 'Forbidden: Active administrator account required' };
+}
 
   return { isAuthorized: false, user, error: 'Forbidden: Administrative privileges required' };
 }

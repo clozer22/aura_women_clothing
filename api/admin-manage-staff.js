@@ -20,7 +20,8 @@ export default async function handler(req, res) {
   }
 
   try {
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const rawServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    const serviceRoleKey = rawServiceKey && !rawServiceKey.includes('YOUR_') ? rawServiceKey : null;
     const anonKey =
       process.env.VITE_SUPABASE_ANON_KEY ||
       process.env.SUPABASE_ANON_KEY;

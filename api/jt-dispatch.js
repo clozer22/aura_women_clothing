@@ -100,7 +100,7 @@ export default async function handler(req, res) {
       try {
         const { data: rpcOrder } = await supabase.rpc('get_order_by_reference', { p_order_ref: cleanRef });
         order = rpcOrder;
-      } catch (e) {}
+      } catch (e) { }
 
       if (!order) {
         const { data: directOrder, error: fetchErr } = await supabase
@@ -152,7 +152,7 @@ export default async function handler(req, res) {
                 updated_at: new Date().toISOString(),
               })
               .eq('id', order.id);
-          } catch (_) {}
+          } catch (_) { }
 
           return res.status(200).json({
             success: true,
@@ -206,7 +206,7 @@ export default async function handler(req, res) {
               updated_at: new Date().toISOString(),
             })
             .eq('id', order.id);
-        } catch (_) {}
+        } catch (_) { }
       }
 
       if (!printResult.success || (!printResult.waybillUrl && !printResult.base64EncodeContent)) {
@@ -270,7 +270,7 @@ export default async function handler(req, res) {
           updated_at: new Date().toISOString(),
         })
         .eq('order_reference', cleanRef);
-    } catch (directErr) {}
+    } catch (directErr) { }
 
     return res.status(200).json({
       success: true,

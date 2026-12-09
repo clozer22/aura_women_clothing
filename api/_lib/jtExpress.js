@@ -14,20 +14,39 @@ const DEFAULT_UAT_PASSWORD = 'VsBq2463';
 const DEFAULT_UAT_BASE_URL = 'https://demoopenapi.jtexpress.ph/webopenplatformapi';
 
 /**
- * Load J&T configuration from environment variables
+ * Load J&T configuration from environment variables.
+ * In Production Mode (JT_EXPRESS_TEST_MODE=false), UAT fallback credentials are strictly disabled.
  */
 export function getJtConfig() {
   ensureServerEnv();
 
-  const isTestMode = process.env.JT_EXPRESS_TEST_MODE !== 'false';
-  const apiAccount = process.env.JT_EXPRESS_API_ACCOUNT || DEFAULT_UAT_ACCOUNT;
-  const privateKey = process.env.JT_EXPRESS_PRIVATE_KEY || DEFAULT_UAT_KEY;
-  const customerCode = process.env.JT_EXPRESS_CUSTOMER_CODE || DEFAULT_UAT_CUSTOMER_CODE;
-  const password = process.env.JT_EXPRESS_PASSWORD || DEFAULT_UAT_PASSWORD;
-  const baseUrl = (
+  const isTestMode = String(process.env.JT_EXPRESS_TEST_MODE ?? 'true').trim().toLowerCase() !== 'false';
+  const apiAccount = (process.env.JT_EXPRESS_API_ACCOUNT || (isTestMode ? DEFAULT_UAT_ACCOUNT : '')).trim();
+  const privateKey = (process.env.JT_EXPRESS_PRIVATE_KEY || (isTestMode ? DEFAULT_UAT_KEY : '')).trim();
+  const customerCode = (process.env.JT_EXPRESS_CUSTOMER_CODE || (isTestMode ? DEFAULT_UAT_CUSTOMER_CODE : '')).trim();
+  const password = (process.env.JT_EXPRESS_PASSWORD || (isTestMode ? DEFAULT_UAT_PASSWORD : '')).trim();
+
+  let rawBaseUrl = (
     process.env.JT_EXPRESS_BASE_URL ||
     (isTestMode ? DEFAULT_UAT_BASE_URL : 'https://openapi.jtexpress.ph/webopenplatformapi')
   ).replace(/\/$/, '');
+
+  if (!isTestMode) {
+    const missing = [];
+    if (!apiAccount) missing.push('JT_EXPRESS_API_ACCOUNT');
+    if (!privateKey) missing.push('JT_EXPRESS_PRIVATE_KEY');
+    if (!customerCode) missing.push('JT_EXPRESS_CUSTOMER_CODE');
+    if (!password) missing.push('JT_EXPRESS_PASSWORD');
+    if (missing.length > 0) {
+      throw new Error(
+        `J&T Express Production Mode (JT_EXPRESS_TEST_MODE=false) is missing required environment variables: ${missing.join(', ')}`
+      );
+    }
+    // Prevent accidental routing to UAT sandbox domain when JT_EXPRESS_TEST_MODE=false
+    if (rawBaseUrl.includes('demoopenapi.jtexpress.ph')) {
+      rawBaseUrl = 'https://openapi.jtexpress.ph/webopenplatformapi';
+    }
+  }
 
   return {
     isTestMode,
@@ -35,7 +54,7 @@ export function getJtConfig() {
     privateKey,
     customerCode,
     password,
-    baseUrl,
+    baseUrl: rawBaseUrl,
   };
 }
 
@@ -55,13 +74,114 @@ export function generateJtDigest(jsonString, privateKey) {
 export function generateJtInternalDigest(customerCode, customerPwd, privateKey) {
   const hashedPwd = crypto
     .createHash('md5')
-    .update((customerPwd || 'VsBq2463') + 'jadada236t2', 'utf8')
+    .update(String(customerPwd || '') + 'jadada236t2', 'utf8')
     .digest('hex')
     .toUpperCase();
   return crypto
     .createHash('md5')
-    .update((customerCode || 'CS-V0398') + hashedPwd + privateKey, 'utf8')
+    .update(String(customerCode || '') + hashedPwd + String(privateKey || ''), 'utf8')
     .digest('base64');
+}
+
+/**
+ * Canonical J&T Express scanType / description to Aura order status mapper.
+ * Used consistently across Push Webhooks (/api/jt-webhook) and Pull Tracking (/api/jt-track, /api/jt-sync-orders).
+ */
+export function mapJtScanToOrderStatus(scanTypeRaw, descRaw) {
+  const scan = String(scanTypeRaw || '').trim().toUpperCase();
+  const desc = String(descRaw || '').trim().toLowerCase();
+
+  // 1. Return to Sender (RTS) / Returned scans (evaluated before SIGN/DELIVER so "RETURN SIGN" maps to RETURNED)
+  if (
+    scan.includes('RETURN') ||
+    scan.includes('RTS') ||
+    scan === '90' ||
+    scan === '110' ||
+    desc.includes('return to sender') ||
+    desc.includes('returned to sender') ||
+    desc.includes('return sign') ||
+    desc.includes('returned parcel')
+  ) {
+    return 'RETURNED';
+  }
+
+  // 2. Courier-side order cancellation
+  if (
+    scan === 'CANCEL' ||
+    scan === 'CANCELLED' ||
+    scan === 'CANCELED' ||
+    desc.includes('order cancelled') ||
+    desc.includes('pickup cancelled')
+  ) {
+    return 'CANCELLED';
+  }
+
+  // 3. Problematic / Failed delivery / Undelivered scans (evaluated before DELIVER so "undelivered" never maps to DELIVERED)
+  if (
+    scan.includes('PROBLEM') ||
+    scan.includes('ABNORMAL') ||
+    scan.includes('FAIL') ||
+    scan.includes('REJECT') ||
+    scan.includes('UNDELIVER') ||
+    scan.includes('DIFFICULT') ||
+    scan === '100' ||
+    desc.includes('undeliver') ||
+    desc.includes('not delivered') ||
+    desc.includes('failed to deliver') ||
+    desc.includes('delivery failed') ||
+    desc.includes('unsuccessful') ||
+    desc.includes('rejected') ||
+    desc.includes('refused')
+  ) {
+    return 'FAILED_TO_DELIVER';
+  }
+
+  // 4. Delivered / Signed by recipient
+  if (
+    scan.includes('SIGN') ||
+    scan === 'DELIVERED' ||
+    scan.includes('DELIVER') ||
+    scan === '80' ||
+    /\bdelivered\b/.test(desc)
+  ) {
+    return 'DELIVERED';
+  }
+
+  // 5. Out for Delivery with local J&T rider
+  if (
+    scan.includes('SEND') ||
+    scan.includes('DISPATCH') ||
+    scan.includes('OUT_FOR_DELIVERY') ||
+    scan.includes('TO_DELIVER') ||
+    scan === '70' ||
+    desc.includes('out for delivery') ||
+    desc.includes('delivering')
+  ) {
+    return 'TO_DELIVER';
+  }
+
+  // 6. Picked up / Collected / Sorting Hub Arrival or Departure (moves AWAITING_COLLECTION -> SHIPPED)
+  if (
+    scan.includes('GOT') ||
+    scan.includes('PICK') ||
+    scan.includes('COLLECT') ||
+    scan.includes('ARRIV') ||
+    scan.includes('DEPART') ||
+    scan.includes('SEAL') ||
+    scan.includes('UNSEAL') ||
+    scan.includes('TRANSIT') ||
+    scan.includes('SHIPPED') ||
+    scan === '10' ||
+    scan === '20' ||
+    scan === '30' ||
+    scan === '40' ||
+    scan === '50' ||
+    scan === '60'
+  ) {
+    return 'SHIPPED';
+  }
+
+  return null;
 }
 
 /**
@@ -150,9 +270,9 @@ export async function createJtOrder(order, options = {}) {
   );
 
   const senderAddr = normalizeJtAddress(
-    process.env.AURA_DISPATCH_SENDER_PROV || 'METRO-MANILA',
-    process.env.AURA_DISPATCH_SENDER_CITY || 'MAKATI',
-    process.env.AURA_DISPATCH_SENDER_AREA || 'BEL-AIR'
+    process.env.AURA_DISPATCH_SENDER_PROV || (config.isTestMode ? 'METRO-MANILA' : 'CAVITE'),
+    process.env.AURA_DISPATCH_SENDER_CITY || (config.isTestMode ? 'MAKATI' : 'GENERAL TRIAS'),
+    process.env.AURA_DISPATCH_SENDER_AREA || (config.isTestMode ? 'BEL-AIR' : 'BICLATAN')
   );
 
   const receiverAddr = normalizeJtAddress(
@@ -264,13 +384,14 @@ export async function createJtOrder(order, options = {}) {
       responseItem.sortingCode !== '-' &&
       Boolean(responseItem?.thirdSortingCode);
 
-    // If J&T rejects due to strict geographic tree validation OR returns no 3-segment sorting code ("-"),
-    // retry with a verified J&T sorting zone while preserving the full destination address so printOrder succeeds!
+    // UAT SANDBOX ONLY: J&T's demo server (demoopenapi.jtexpress.ph) only loads partial NCR sorting zones.
+    // Never overwrite destination province/city/barangay to Makati in Production (!config.isTestMode).
     if (
-      (rawResponse?.code === 0 && String(rawResponse?.msg || '').includes('invalid')) ||
-      !hasValidThreeSegmentCode
+      config.isTestMode &&
+      ((rawResponse?.code === 0 && String(rawResponse?.msg || '').includes('invalid')) ||
+        !hasValidThreeSegmentCode)
     ) {
-      console.warn(`[J&T Express] Address (${receiverAddr.prov} / ${receiverAddr.city} / ${receiverAddr.area}) produced no 3-segment code. Retrying with verified J&T sorting zone while preserving full destination address.`);
+      console.warn(`[J&T Express UAT] Address (${receiverAddr.prov} / ${receiverAddr.city} / ${receiverAddr.area}) produced no UAT 3-segment code. Retrying with UAT sorting zone while preserving destination in remarks.`);
 
       const fullAddressParts = [
         shippingAddress.street || shippingAddress.address,
@@ -297,6 +418,23 @@ export async function createJtOrder(order, options = {}) {
       };
 
       apiAttempt = await submitToJt(retryBiz);
+      rawResponse = apiAttempt.rawResponse;
+    } else if (
+      !config.isTestMode &&
+      rawResponse?.code === 0 &&
+      String(rawResponse?.msg || '').toLowerCase().includes('city')
+    ) {
+      // Production city naming retry: try preserving "CITY" suffix (e.g. "GENERAL TRIAS CITY") for the customer's actual city
+      const rawCityUpper = String(shippingAddress.city || '').trim().toUpperCase();
+      const altCity = rawCityUpper.endsWith('CITY') ? receiverAddr.city : `${receiverAddr.city} CITY`;
+      const prodRetryBiz = {
+        ...bizContent,
+        receiver: {
+          ...bizContent.receiver,
+          city: altCity,
+        },
+      };
+      apiAttempt = await submitToJt(prodRetryBiz);
       rawResponse = apiAttempt.rawResponse;
     }
 
@@ -354,10 +492,23 @@ export async function createJtOrder(order, options = {}) {
       }
     }
   } catch (netErr) {
+    if (!config.isTestMode) {
+      throw new Error(`J&T Express production API request failed: ${netErr.message}`);
+    }
     console.warn('[J&T Express] Sandbox network call failed, engaging High-Fidelity UAT Simulator:', netErr.message);
   }
 
-  // 3. High-Fidelity UAT Sandbox Simulator (Only if network fails or sandbox is offline)
+  // 3. In Production Mode, NEVER fabricate a fake simulator tracking number if J&T addOrder failed
+  if (!liveResult && !config.isTestMode) {
+    const jtReason =
+      rawResponse?.msg ||
+      rawResponse?.reason ||
+      rawResponse?.data?.msg ||
+      'J&T Express production booking did not return a valid waybill number. Please check J&T credentials and shipping address.';
+    throw new Error(`J&T Express Booking Error: ${jtReason}`);
+  }
+
+  // 4. High-Fidelity UAT Sandbox Simulator (Strictly restricted to UAT / Test Mode when sandbox is offline)
   if (!liveResult) {
     const sandboxTracking = generateSandboxBillcode('JT');
     const sortingCode = shippingAddress.province?.toUpperCase().includes('CEBU')
@@ -424,7 +575,7 @@ export async function trackJtOrder(trackingNumber, orderReference = '', orderRec
 
   let liveCheckpoints = null;
   let liveStatus = orderRecord?.status || 'TO_SHIP';
-  let latestLocation = 'Aura Atelier, Salcedo Village, Makati';
+  let latestLocation = 'Aura Fulfillment Hub, General Trias, Cavite';
   let latestUpdate = orderRecord?.created_at || now.toISOString();
 
   // 1. Query live J&T Tracking API (/api/logistics/trace)
@@ -463,17 +614,10 @@ export async function trackJtOrder(trackingNumber, orderReference = '', orderRec
         data?.responseitems?.[0]?.traces;
 
       if (Array.isArray(traces) && traces.length > 0) {
-        liveCheckpoints = traces.map((t) => {
+        const mappedCheckpoints = traces.map((t) => {
           const scan = (t.scanType || t.status || t.scanTypeName || '').toUpperCase();
           const desc = t.desc || t.reason || t.scanTypeName || '';
-          let stage = 'SHIPPED';
-          if (scan.includes('SIGN') || scan.includes('DELIVER') || desc.toLowerCase().includes('delivered')) {
-            stage = 'DELIVERED';
-          } else if (scan.includes('SEND') || scan.includes('DISPATCH') || scan.includes('OUT')) {
-            stage = 'TO_DELIVER';
-          } else if (scan.includes('GOT') || scan.includes('PICK') || scan.includes('ARRIV') || scan.includes('DEPART')) {
-            stage = 'SHIPPED';
-          }
+          const stage = mapJtScanToOrderStatus(scan, desc) || 'SHIPPED';
 
           return {
             time: t.scanTime || t.time || now.toISOString(),
@@ -482,6 +626,14 @@ export async function trackJtOrder(trackingNumber, orderReference = '', orderRec
             desc: desc || 'In Transit with Courier',
             location: t.siteName || t.city || 'J&T Logistics Facility',
           };
+        });
+
+        // Sort ascending by timestamp so index [length - 1] is always the newest J&T scan
+        liveCheckpoints = mappedCheckpoints.sort((a, b) => {
+          const ta = new Date(a.time).getTime();
+          const tb = new Date(b.time).getTime();
+          if (Number.isNaN(ta) || Number.isNaN(tb)) return 0;
+          return ta - tb;
         });
 
         const latest = liveCheckpoints[liveCheckpoints.length - 1];
@@ -503,7 +655,7 @@ export async function trackJtOrder(trackingNumber, orderReference = '', orderRec
       status: 'ORDER_PLACED',
       stage: 'TO_SHIP',
       desc: 'Order placed & scheduled for J&T Express courier collection.',
-      location: 'Aura Atelier, Salcedo Village, Makati',
+      location: 'Aura Fulfillment Hub, General Trias, Cavite',
     },
   ];
 

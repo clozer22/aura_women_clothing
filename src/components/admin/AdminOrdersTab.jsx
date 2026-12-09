@@ -304,6 +304,35 @@ const AdminOrdersTab = ({
     return 'AWAITING_SHIPMENT';
   };
 
+  // Once an order reaches AWAITING_COLLECTION (or any subsequent J&T courier stage / terminal state),
+  // admins can no longer manually modify its status. Status updates come strictly from J&T Express.
+  const isCourierControlledOrder = (order) => {
+    if (!order) return false;
+    const s = (order.status || '').toUpperCase();
+    if (
+      [
+        'AWAITING_COLLECTION',
+        'SHIPPED',
+        'IN_TRANSIT',
+        'TO_DELIVER',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'COMPLETED',
+        'RETURNED',
+        'REFUNDED',
+        'FAILED_TO_DELIVER',
+        'DELIVERY_FAILED',
+        'CANCELLED',
+      ].includes(s)
+    ) {
+      return true;
+    }
+    return (
+      order.arranged_for_collection === true ||
+      order.shipment_status === 'COLLECTION_ARRANGED'
+    );
+  };
+
   // Helper to check if an order belongs in To Ship pipeline
   const isToShipOrder = (order) => {
     const orderStatus = (order.status || 'PENDING').toUpperCase();
@@ -453,40 +482,42 @@ const AdminOrdersTab = ({
   // - Generates J&T Express tracking number if unassigned
   // - Opens A6 2-page print modal
   const handleArrangeShipment = async (order, options = { printAfter: true }) => {
+    if (isCourierControlledOrder(order)) {
+      alert('This order is already in J&T Express Collection. Subsequent status updates are controlled automatically by J&T Express.');
+      return;
+    }
     setIsArrangingShipmentId(order.id);
     setActiveDropdownOrderId(null);
     try {
       let finalOrder = { ...order };
 
-      // 1. If tracking number not yet assigned, call J&T Express dispatch API
+      // 1. If tracking number not yet assigned, book shipment with J&T Express API (must succeed before moving to Collection)
       if (!order.tracking_number) {
-        try {
-          const { data: { session: ssn } } = await supabase.auth.getSession();
-          const adminTok = ssn?.access_token || '';
-          const res = await fetch(`/api/jt-dispatch?ref=${order.order_reference}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(adminTok ? { Authorization: `Bearer ${adminTok}` } : {}),
-            },
-            body: JSON.stringify({
-              orderReference: order.order_reference,
-              status: 'AWAITING_COLLECTION',
-            }),
-          });
-          const data = await res.json();
-          if (data && data.trackingNumber) {
-            finalOrder = {
-              ...finalOrder,
-              tracking_number: data.trackingNumber,
-              courier_name: data.courierName || 'J&T Express',
-              waybill_url: data.waybillUrl,
-              shipment_status: 'BOOKED',
-            };
-          }
-        } catch (dispatchErr) {
-          console.warn('[Arrange Shipment] J&T Dispatch API note:', dispatchErr.message);
+        const { data: { session: ssn } } = await supabase.auth.getSession();
+        const adminTok = ssn?.access_token || '';
+        const res = await fetch(`/api/jt-dispatch?ref=${order.order_reference}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(adminTok ? { Authorization: `Bearer ${adminTok}` } : {}),
+          },
+          body: JSON.stringify({
+            orderReference: order.order_reference,
+            status: 'AWAITING_COLLECTION',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.trackingNumber) {
+          throw new Error(data?.error || 'Failed to register shipment with J&T Express. Please check recipient address and J&T credentials.');
         }
+        finalOrder = {
+          ...finalOrder,
+          tracking_number: data.trackingNumber,
+          courier_name: data.courierName || 'J&T Express',
+          waybill_url: data.waybillUrl,
+          shipment_status: 'BOOKED',
+          arranged_for_collection: true,
+        };
       }
 
       // 2. Transition status to AWAITING_COLLECTION
@@ -501,6 +532,7 @@ const AdminOrdersTab = ({
       if (onUpdateOrderStatus) {
         await onUpdateOrderStatus(order.id, 'AWAITING_COLLECTION', modifierInfo, {
           shipment_status: 'BOOKED',
+          arranged_for_collection: true,
           tracking_number: finalOrder.tracking_number,
           courier_name: finalOrder.courier_name || 'J&T Express',
           waybill_url: finalOrder.waybill_url,
@@ -511,6 +543,7 @@ const AdminOrdersTab = ({
         ...finalOrder,
         status: 'AWAITING_COLLECTION',
         shipment_status: 'BOOKED',
+        arranged_for_collection: true,
       };
 
       setShipmentFeedback({
@@ -553,57 +586,65 @@ const AdminOrdersTab = ({
         admin_notes: notePayload,
       };
 
-      // Ensure J&T tracking number is present
-      if (!finalOrder.tracking_number) {
-        try {
-          const { data: { session: ssn } } = await supabase.auth.getSession();
-          const adminTok = ssn?.access_token || '';
-          const res = await fetch(`/api/jt-dispatch?ref=${noteModalOrder.order_reference}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(adminTok ? { Authorization: `Bearer ${adminTok}` } : {}),
-            },
-            body: JSON.stringify({
-              orderReference: noteModalOrder.order_reference,
-              status: 'AWAITING_COLLECTION',
-            }),
-          });
-          const data = await res.json();
-          if (data && data.trackingNumber) {
-            finalOrder.tracking_number = data.trackingNumber;
-            finalOrder.courier_name = data.courierName || 'J&T Express';
-            finalOrder.waybill_url = data.waybillUrl;
-            finalOrder.shipment_status = 'BOOKED';
-          }
-        } catch (e) {
-          console.warn('[Add Note] Dispatch note:', e.message);
+      const alreadyInCollection = isCourierControlledOrder(noteModalOrder);
+
+      // Ensure J&T tracking number is booked if arranging for the first time
+      if (!alreadyInCollection && !finalOrder.tracking_number) {
+        const { data: { session: ssn } } = await supabase.auth.getSession();
+        const adminTok = ssn?.access_token || '';
+        const res = await fetch(`/api/jt-dispatch?ref=${noteModalOrder.order_reference}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(adminTok ? { Authorization: `Bearer ${adminTok}` } : {}),
+          },
+          body: JSON.stringify({
+            orderReference: noteModalOrder.order_reference,
+            status: 'AWAITING_COLLECTION',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.trackingNumber) {
+          throw new Error(data?.error || 'Failed to register shipment with J&T Express.');
         }
+        finalOrder.tracking_number = data.trackingNumber;
+        finalOrder.courier_name = data.courierName || 'J&T Express';
+        finalOrder.waybill_url = data.waybillUrl;
+        finalOrder.shipment_status = 'BOOKED';
+        finalOrder.arranged_for_collection = true;
       }
 
       const flagLabel = flag !== 'none' ? `${flag.toUpperCase()} flag` : 'No flag';
+      const targetStatus = alreadyInCollection ? noteModalOrder.status : 'AWAITING_COLLECTION';
       const modifierInfo = {
         name: currentAdmin?.name || currentAdmin?.email?.split('@')[0] || 'Administrator',
         email: currentAdmin?.email || '',
         role: currentAdmin?.role || 'Admin',
-        action: `Added note (${flagLabel}): "${note.trim()}" & arranged shipment`,
+        action: alreadyInCollection
+          ? `Updated note (${flagLabel}): "${note.trim()}"`
+          : `Added note (${flagLabel}): "${note.trim()}" & arranged shipment`,
         timestamp: new Date().toISOString(),
       };
 
-      // Update in Supabase: status to AWAITING_COLLECTION, note, and tracking
+      // Update in Supabase: keep existing status if already in collection, or move to AWAITING_COLLECTION
       if (onUpdateOrderStatus) {
-        await onUpdateOrderStatus(noteModalOrder.id, 'AWAITING_COLLECTION', modifierInfo, {
+        await onUpdateOrderStatus(noteModalOrder.id, targetStatus, modifierInfo, {
           admin_notes: notePayload,
-          shipment_status: 'BOOKED',
-          tracking_number: finalOrder.tracking_number,
-          courier_name: finalOrder.courier_name || 'J&T Express',
-          waybill_url: finalOrder.waybill_url,
+          ...(!alreadyInCollection
+            ? {
+                shipment_status: 'BOOKED',
+                arranged_for_collection: true,
+                tracking_number: finalOrder.tracking_number,
+                courier_name: finalOrder.courier_name || 'J&T Express',
+                waybill_url: finalOrder.waybill_url,
+              }
+            : {}),
         });
       }
 
       const readyOrder = {
         ...finalOrder,
-        status: 'AWAITING_COLLECTION',
+        status: targetStatus,
         admin_notes: notePayload,
       };
 
@@ -1076,6 +1117,10 @@ const AdminOrdersTab = ({
   // Confirm and Execute J&T Dispatch
   const handleConfirmJntDispatch = async () => {
     if (!dispatchModalOrder) return;
+    if (isCourierControlledOrder(dispatchModalOrder)) {
+      alert('This order is already in J&T Express Collection. Subsequent status updates are controlled automatically by J&T Express.');
+      return;
+    }
     setIsDispatchingJnt(true);
     setShipmentFeedback(null);
     try {
@@ -1083,7 +1128,7 @@ const AdminOrdersTab = ({
       const token = session?.access_token || '';
 
       // Direct J&T Express Open API Booking
-      let res = await fetch('/api/jt-dispatch', {
+      const res = await fetch('/api/jt-dispatch', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1096,25 +1141,6 @@ const AdminOrdersTab = ({
           status: 'AWAITING_COLLECTION',
         }),
       });
-
-      // Fallback to Shipmates if direct J&T fails
-      if (!res.ok) {
-        res = await fetch('/api/shipmates-book', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            orderReference: dispatchModalOrder.order_reference,
-            preferredCourier: dispatchForm.preferredCourier,
-            weightKg: parseFloat(dispatchForm.weightKg) || 0.5,
-            pouchSize: dispatchForm.pouchSize,
-            notes: dispatchForm.notes,
-            forceRebook: true,
-          }),
-        });
-      }
 
       const text = await res.text();
       let data = {};
@@ -1145,6 +1171,7 @@ const AdminOrdersTab = ({
           courier_name: data.courierName,
           waybill_url: data.waybillUrl,
           shipment_status: 'BOOKED',
+          arranged_for_collection: true,
         });
       }
 
@@ -1154,6 +1181,7 @@ const AdminOrdersTab = ({
         courier_name: data.courierName,
         waybill_url: data.waybillUrl,
         shipment_status: 'BOOKED',
+        arranged_for_collection: true,
         status: 'AWAITING_COLLECTION',
         last_touched_by: modifierInfo,
       };
@@ -1200,9 +1228,18 @@ const AdminOrdersTab = ({
     setBulkWaybillOrders(ordersWithTracking);
   };
 
-  // Confirm Order Cancellation
+  // Confirm Order Cancellation (Strictly allowed only BEFORE order enters Awaiting Collection)
   const handleConfirmCancelOrder = async () => {
     if (!cancellingOrder || !onUpdateOrderStatus) return;
+    if (isCourierControlledOrder(cancellingOrder)) {
+      setShipmentFeedback({
+        type: 'error',
+        orderRef: cancellingOrder.order_reference,
+        message: 'Orders already arranged for J&T Express Collection cannot be manually cancelled. Status updates now depend on J&T Express.',
+      });
+      setCancellingOrder(null);
+      return;
+    }
     setIsSubmittingCancel(true);
     const reasonText = cancelNotes.trim() ? `${cancelReason} (${cancelNotes.trim()})` : cancelReason;
     const modifierInfo = {
@@ -1394,13 +1431,13 @@ const AdminOrdersTab = ({
             <span className="text-[10px] uppercase font-bold tracking-wider text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200/60">
               Orders & Shipping
             </span>
-            <span className="text-xs text-slate-400 font-medium">Logistics & Shipmates Test Dispatch</span>
+            <span className="text-xs text-slate-400 font-medium">J&T Express Automated Fulfillment</span>
           </div>
           <h2 className="text-2xl sm:text-3xl font-bold font-sans text-slate-900 tracking-tight">
             Manage Orders
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Track fulfillment pipeline stages, Shipmates courier booking, and waybill printing.
+            Arrange shipments for J&T Express collection, print official waybills, and monitor automated J&T status updates.
           </p>
         </div>
 
@@ -1645,36 +1682,16 @@ const AdminOrdersTab = ({
                 Clear
               </button>
 
-              {pendingSelected.length > 0 && (
-                <button
-                  onClick={handleBulkAcceptOrders}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl shadow-xs transition-all cursor-pointer"
-                  title="Move all selected pending orders to To Ship"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Accept ({pendingSelected.length})</span>
-                </button>
-              )}
-
               {trackingSelected.length > 0 && (
                 <button
                   onClick={handleBulkPrintWaybills}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
-                  title="Print official thermal waybills for all selected dispatched orders"
+                  title="Print thermal waybills for all selected dispatched orders"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print ({trackingSelected.length}) Waybills</span>
                 </button>
               )}
-
-              <button
-                onClick={handleBulkBookShipmates}
-                disabled={isBulkBooking}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl shadow-xs shadow-blue-500/20 transition-all cursor-pointer disabled:opacity-50"
-              >
-                <Send className={`w-3.5 h-3.5 ${isBulkBooking ? 'animate-spin' : ''}`} />
-                <span>{isBulkBooking ? 'Processing...' : 'Bulk Book Riders'}</span>
-              </button>
             </div>
           </div>
         );
@@ -2023,7 +2040,7 @@ const AdminOrdersTab = ({
                                   </a>
                                 )}
 
-                                {(order.status || '').toUpperCase() !== 'CANCELLED' && (
+                                {fulfillmentStage === 'AWAITING_SHIPMENT' && !isCourierControlledOrder(order) && (
                                   <button
                                     onClick={() => {
                                       setActiveDropdownOrderId(null);
@@ -2061,17 +2078,6 @@ const AdminOrdersTab = ({
                       <Eye className="w-3.5 h-3.5 text-slate-500" />
                       <span>Details</span>
                     </button>
-
-                    {/* Cancel Order Action */}
-                    {!isInToShip && (order.status || '').toUpperCase() !== 'CANCELLED' && (order.status || '').toUpperCase() !== 'DELIVERED' && (
-                      <button
-                        onClick={() => setCancellingOrder(order)}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                        title="Cancel this order"
-                      >
-                        <Ban className="w-4 h-4" />
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -2125,30 +2131,33 @@ const AdminOrdersTab = ({
                   </div>
                 </div>
 
-                {/* Bottom Row: Quick Status Updater & Tracking Number Management */}
+                {/* Bottom Row: Read-Only Courier-Driven Status & J&T Tracking Info */}
                 <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs bg-slate-50/60 p-3 rounded-xl">
-                  {/* Status Dropdown */}
+                  {/* Read-Only Fulfillment Status Indicator */}
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-[11px] text-slate-600">
                       Status:
                     </span>
-                    <select
-                      value={(order.status || 'PENDING').toUpperCase()}
-                      disabled={isUpdatingStatus === order.id}
-                      onChange={(e) => handleStatusChange(order, e.target.value)}
-                      className="px-2.5 py-1 bg-white border border-slate-200 text-xs font-semibold text-slate-800 rounded-lg focus:outline-none focus:border-blue-500 cursor-pointer disabled:opacity-50"
+                    <span
+                      className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${getStatusBadgeClass(
+                        order.status
+                      )}`}
                     >
-                      {statusOptions.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {isUpdatingStatus === order.id && (
-                      <span className="text-[10px] text-blue-600 font-semibold animate-pulse">Updating...</span>
+                      {statusOptions.find((opt) => opt.value === (order.status || 'PENDING').toUpperCase())?.label ||
+                        (order.status || 'PENDING')}
+                    </span>
+
+                    {isCourierControlledOrder(order) && (order.status || '').toUpperCase() !== 'CANCELLED' && (
+                      <span
+                        className="text-[10px] font-semibold text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full inline-flex items-center gap-1"
+                        title="Order is handed over to J&T Express. Status updates automatically via J&T scans."
+                      >
+                        <Truck className="w-2.5 h-2.5 text-[#DA291C]" />
+                        <span>Auto-synced via J&T Express</span>
+                      </span>
                     )}
 
-                    {/* Out for Delivery Email Badge / Quick Dispatch Button */}
+                    {/* Out for Delivery Email Badge */}
                     {order.shipment_payload?.out_for_delivery_notified_at ? (
                       <span
                         className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full inline-flex items-center gap-1 shadow-2xs"
@@ -2157,89 +2166,45 @@ const AdminOrdersTab = ({
                         <Mail className="w-2.5 h-2.5 text-emerald-600" />
                         <span>Email Sent</span>
                       </span>
-                    ) : order.status === 'TO_DELIVER' ? (
-                      <button
-                        type="button"
-                        onClick={() => handleSendDeliveryEmailManually(order)}
-                        disabled={isSendingDeliveryEmail === order.id}
-                        className="text-[10px] font-semibold text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2 py-0.5 rounded-full inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors shadow-2xs"
-                        title="Dispatch Out for Delivery email to customer"
-                      >
-                        <Mail className="w-2.5 h-2.5 text-teal-600" />
-                        <span>{isSendingDeliveryEmail === order.id ? 'Sending...' : 'Notify Email'}</span>
-                      </button>
                     ) : null}
                   </div>
 
-                  {/* Tracking Number Input / Link */}
+                  {/* Read-Only J&T Tracking Number & Official Waybill Actions */}
                   <div className="flex items-center gap-3">
-                    {isEditingThisTracking ? (
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          placeholder="Tracking # (e.g. JT12345)"
-                          value={trackingForm.trackingNumber}
-                          onChange={(e) => setTrackingForm({ ...trackingForm, trackingNumber: e.target.value })}
-                          className="px-2.5 py-1 text-xs bg-white border border-slate-200 text-slate-800 w-36 rounded-lg focus:outline-none focus:border-blue-500"
-                        />
-                        <button
-                          onClick={() => handleSaveTracking(order.id)}
-                          className="p-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded-lg cursor-pointer transition-colors"
-                          title="Save Tracking"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setEditingTrackingId(null)}
-                          className="p-1.5 bg-white border border-slate-200 text-slate-500 hover:text-slate-700 rounded-lg cursor-pointer"
-                          title="Cancel"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-500">
-                          Tracking:{' '}
-                          <strong className="text-slate-800">
-                            {order.tracking_number || 'Unassigned'}
-                          </strong>
-                        </span>
-                        <button
-                          onClick={() => startEditTracking(order)}
-                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Edit2 className="w-3 h-3" />
-                          <span>{order.tracking_number ? 'Edit' : 'Assign'}</span>
-                        </button>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        Tracking:{' '}
+                        <strong className="text-slate-800 font-mono">
+                          {order.tracking_number || 'Assigned on Arrange Shipment'}
+                        </strong>
+                      </span>
 
-                        {order.tracking_number && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleSyncSingleOrder(order)}
-                              disabled={syncingOrderId === order.id}
-                              className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 inline-flex items-center gap-1 border-l border-slate-200 pl-2 ml-1 cursor-pointer disabled:opacity-50"
-                              title="Sync parcel status live with J&T Express tracking scans"
-                            >
-                              <RefreshCw className={`w-3 h-3 ${syncingOrderId === order.id ? 'animate-spin text-rose-600' : ''}`} />
-                              <span>{syncingOrderId === order.id ? 'Syncing...' : 'Sync J&T'}</span>
-                            </button>
+                      {order.tracking_number && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleSyncSingleOrder(order)}
+                            disabled={syncingOrderId === order.id}
+                            className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 inline-flex items-center gap-1 border-l border-slate-200 pl-2 ml-1 cursor-pointer disabled:opacity-50"
+                            title="Sync parcel status live with J&T Express tracking scans"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${syncingOrderId === order.id ? 'animate-spin text-rose-600' : ''}`} />
+                            <span>{syncingOrderId === order.id ? 'Syncing...' : 'Sync J&T'}</span>
+                          </button>
 
-                            <button
-                              type="button"
-                              onClick={() => handlePrintOfficialJtWaybill(order)}
-                              disabled={printingJtWaybillId === order.id}
-                              className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 border-l border-slate-200 pl-2 ml-1 cursor-pointer disabled:opacity-50"
-                              title="Open Official J&T Express Waybill PDF (/api/order/printOrder)"
-                            >
-                              <FileText className="w-3 h-3 text-blue-500" />
-                              <span>{printingJtWaybillId === order.id ? 'Loading Waybill...' : 'Waybill'}</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    )}
+                          <button
+                            type="button"
+                            onClick={() => handlePrintOfficialJtWaybill(order)}
+                            disabled={printingJtWaybillId === order.id}
+                            className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 border-l border-slate-200 pl-2 ml-1 cursor-pointer disabled:opacity-50"
+                            title="Open Official J&T Express Waybill PDF (/api/order/printOrder)"
+                          >
+                            <FileText className="w-3 h-3 text-blue-500" />
+                            <span>{printingJtWaybillId === order.id ? 'Loading Waybill...' : 'Waybill'}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -2470,20 +2435,20 @@ const AdminOrdersTab = ({
                 </div>
               )}
 
-              {/* Shipmates Logistics & Dispatch Panel */}
+              {/* J&T Express Logistics & Fulfillment Panel */}
               <div className="p-4 bg-blue-50/50 border border-blue-200/60 rounded-xl text-xs space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Truck className="w-4 h-4 text-blue-600" />
-                    <span className="font-bold text-slate-900">Shipmates Logistics Dispatch</span>
+                    <span className="font-bold text-slate-900">J&T Express Logistics & Fulfillment</span>
                   </div>
                   {selectedOrder.tracking_number ? (
                     <span className="text-[10px] uppercase font-bold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full">
-                      Booked
+                      Booked with J&T
                     </span>
                   ) : (
                     <span className="text-[10px] uppercase font-bold px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full">
-                      Unbooked
+                      Awaiting Arrangement
                     </span>
                   )}
                 </div>
@@ -2495,7 +2460,7 @@ const AdminOrdersTab = ({
                   </div>
                   <div className="bg-white p-2.5 rounded-lg border border-slate-200/60">
                     <span className="text-slate-400 block text-[10px]">Tracking Number</span>
-                    <strong className="text-slate-800 truncate block">
+                    <strong className="text-slate-800 truncate block font-mono">
                       {selectedOrder.tracking_number || 'Not Dispatched'}
                     </strong>
                   </div>
@@ -2505,10 +2470,10 @@ const AdminOrdersTab = ({
                       {selectedOrder.tracking_number ? (
                         <button
                           type="button"
-                          onClick={() => setSelectedWaybillOrder(selectedOrder)}
+                          onClick={() => handlePrintOfficialJtWaybill(selectedOrder)}
                           className="text-blue-600 font-bold underline inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <span>Print Waybill (AWB)</span>
+                          <span>Official J&T Waybill</span>
                           <Printer className="w-3 h-3 text-blue-600" />
                         </button>
                       ) : (
@@ -2518,37 +2483,27 @@ const AdminOrdersTab = ({
                   </div>
                 </div>
 
-                {/* Dispatch Trigger in Modal */}
+                {/* Dispatch / Waybill Actions in Modal */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    {/* Accept Order if PENDING */}
-                    {(selectedOrder.status || '').toUpperCase() === 'PENDING' && (
+                    {!isCourierControlledOrder(selectedOrder) && (
                       <button
-                        onClick={() => handleAcceptOrder(selectedOrder)}
-                        disabled={isAcceptingOrderId === selectedOrder.id}
-                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        onClick={() => openDispatchModal(selectedOrder)}
+                        className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
-                        <CheckCircle2 className={`w-3.5 h-3.5 ${isAcceptingOrderId === selectedOrder.id ? 'animate-spin' : ''}`} />
-                        <span>Accept Order</span>
+                        <Package className="w-3.5 h-3.5" />
+                        <span>Arrange Shipment to Collection</span>
                       </button>
                     )}
-
-                    <button
-                      onClick={() => openDispatchModal(selectedOrder)}
-                      className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Truck className="w-3.5 h-3.5" />
-                      <span>{selectedOrder.tracking_number ? 'Re-configure J&T Dispatch' : 'Dispatch J&T Express'}</span>
-                    </button>
 
                     {selectedOrder.tracking_number && (
                       <button
                         type="button"
-                        onClick={() => setSelectedWaybillOrder(selectedOrder)}
+                        onClick={() => setA6PrintOrder(selectedOrder)}
                         className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer shadow-xs"
                       >
                         <Printer className="w-3.5 h-3.5" />
-                        <span>Print Waybill (AWB)</span>
+                        <span>Print Waybill & Packing List</span>
                       </button>
                     )}
 
@@ -2564,7 +2519,7 @@ const AdminOrdersTab = ({
                       </button>
                     )}
 
-                    {(selectedOrder.status || '').toUpperCase() !== 'CANCELLED' && (selectedOrder.status || '').toUpperCase() !== 'DELIVERED' && (
+                    {!isCourierControlledOrder(selectedOrder) && (
                       <button
                         type="button"
                         onClick={() => setCancellingOrder(selectedOrder)}
@@ -2575,22 +2530,7 @@ const AdminOrdersTab = ({
                       </button>
                     )}
                   </div>
-
-                  {selectedOrder.shipment_payload && (
-                    <button
-                      onClick={() => setShowRawPayload(!showRawPayload)}
-                      className="text-[11px] text-slate-500 hover:text-slate-800 underline cursor-pointer"
-                    >
-                      {showRawPayload ? 'Hide API Payload' : 'Inspect Shipmates JSON Payload'}
-                    </button>
-                  )}
                 </div>
-
-                {showRawPayload && selectedOrder.shipment_payload && (
-                  <pre className="p-3 bg-slate-900 text-emerald-400 rounded-lg text-[10px] overflow-x-auto max-h-48 scrollbar-thin">
-                    {JSON.stringify(selectedOrder.shipment_payload, null, 2)}
-                  </pre>
-                )}
 
                 {/* Live Courier Tracking & Notification Status Panel */}
                 <div className="pt-3 border-t border-slate-200/80 space-y-3">
@@ -2600,15 +2540,19 @@ const AdminOrdersTab = ({
                         <span className="text-[10px] font-bold uppercase tracking-wider text-red-700 bg-red-100/70 border border-red-200 px-2 py-0.5 rounded">
                           J&T Express Courier Tracking
                         </span>
-                        <span className="text-xs font-bold text-slate-800">
-                          {selectedOrder.tracking_number || 'Awaiting Dispatch'}
+                        <span className="text-xs font-bold text-slate-800 font-mono">
+                          {selectedOrder.tracking_number || 'Awaiting Arrangement'}
                         </span>
                       </div>
-                      {selectedOrder.courier_last_description && (
+                      {selectedOrder.courier_last_description ? (
                         <p className="text-[11px] text-slate-600 mt-1">
                           Latest Scan: <strong>{selectedOrder.courier_last_description}</strong>
                         </p>
-                      )}
+                      ) : isCourierControlledOrder(selectedOrder) && (selectedOrder.status || '').toUpperCase() !== 'CANCELLED' ? (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Status updates are locked to J&T Express push webhooks and courier scans.
+                        </p>
+                      ) : null}
                     </div>
 
                     {selectedOrder.tracking_number && (
@@ -2648,117 +2592,18 @@ const AdminOrdersTab = ({
                       </p>
                     </div>
                   ) : (
-                    <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-                      <div>
-                        <div className="flex items-center gap-1.5 font-semibold text-blue-950">
-                          <Mail className="w-3.5 h-3.5 text-blue-600" />
-                          <span>Customer Delivery Email Notification</span>
-                        </div>
-                        <p className="text-blue-800/80 text-[11px] mt-0.5">
-                          {selectedOrder.customer_email
-                            ? `Will be dispatched automatically to ${selectedOrder.customer_email} when parcel reaches "Out for Delivery".`
-                            : 'No customer email address on file for this order.'}
-                        </p>
+                    <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl text-xs">
+                      <div className="flex items-center gap-1.5 font-semibold text-blue-950">
+                        <Mail className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Automated Delivery Email Notification</span>
                       </div>
-                      {selectedOrder.customer_email && (
-                        <button
-                          type="button"
-                          onClick={() => handleSendDeliveryEmailManually(selectedOrder)}
-                          disabled={isSendingDeliveryEmail === selectedOrder.id}
-                          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 shadow-2xs"
-                        >
-                          <Mail className="w-3.5 h-3.5" />
-                          <span>{isSendingDeliveryEmail === selectedOrder.id ? 'Sending...' : 'Send Delivery Email'}</span>
-                        </button>
-                      )}
+                      <p className="text-blue-800/80 text-[11px] mt-0.5">
+                        {selectedOrder.customer_email
+                          ? `Automatically sent to ${selectedOrder.customer_email} when J&T Express scans the parcel as "Out for Delivery".`
+                          : 'No customer email address on file for this order.'}
+                      </p>
                     </div>
                   )}
-
-                  {/* Demo Simulator Mode (For Sandbox Testing) */}
-                  <div className="p-3 bg-amber-50/60 border border-amber-200 rounded-xl space-y-2">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] uppercase font-bold text-amber-800 bg-amber-200/80 px-2 py-0.5 rounded border border-amber-300">
-                          Demo Simulator Mode
-                        </span>
-                        <span className="text-[11px] font-medium text-slate-600">
-                          Test delivery stage transitions & email triggers
-                        </span>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-slate-500">
-                      In production, order status automatically synchronizes with J&T Express tracking scans. Clicking <strong>Out for Delivery</strong> below will test-advance the status and trigger an official notification email to the customer.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await handleStatusChange(selectedOrder, 'SHIPPED');
-                          setSelectedOrder((prev) => ({ ...prev, status: 'SHIPPED' }));
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-all cursor-pointer flex items-center gap-1.5 ${selectedOrder.status === 'SHIPPED'
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                          }`}
-                      >
-                        <Truck className="w-3 h-3" />
-                        <span>1. In Transit</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await handleStatusChange(selectedOrder, 'TO_DELIVER');
-                          setSelectedOrder((prev) => ({
-                            ...prev,
-                            status: 'TO_DELIVER',
-                            shipment_payload: {
-                              ...(prev.shipment_payload || {}),
-                              out_for_delivery_notified_at: new Date().toISOString(),
-                              out_for_delivery_recipient: prev.customer_email,
-                            },
-                          }));
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-all cursor-pointer flex items-center gap-1.5 ${selectedOrder.status === 'TO_DELIVER'
-                          ? 'bg-teal-600 text-white border-teal-600 shadow-xs'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                          }`}
-                      >
-                        <Clock className="w-3 h-3" />
-                        <span>2. Out for Delivery</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await handleStatusChange(selectedOrder, 'DELIVERED');
-                          setSelectedOrder((prev) => ({ ...prev, status: 'DELIVERED' }));
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-all cursor-pointer flex items-center gap-1.5 ${selectedOrder.status === 'DELIVERED'
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                          }`}
-                      >
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>3. Delivered</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await handleStatusChange(selectedOrder, 'TO_SHIP');
-                          setSelectedOrder((prev) => ({ ...prev, status: 'TO_SHIP' }));
-                        }}
-                        className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${selectedOrder.status === 'TO_SHIP'
-                          ? 'bg-purple-600 text-white border-purple-600'
-                          : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
-                          }`}
-                        title="Reset to To Ship"
-                      >
-                        <span>Reset</span>
-                      </button>
-                    </div>
-                  </div>
                 </div>
               </div>
 

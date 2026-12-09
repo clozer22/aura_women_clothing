@@ -30,7 +30,10 @@ export default async function handler(req, res) {
 
     const cleanRef = ref.trim().toUpperCase();
     const incomingAuthHeader = req.headers?.authorization || req.headers?.Authorization || '';
-    const hasServiceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+    const hasServiceRole = Boolean(
+      process.env.SUPABASE_SERVICE_ROLE_KEY &&
+      !process.env.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_')
+    );
     const customHeaders = !hasServiceRole && incomingAuthHeader ? { Authorization: incomingAuthHeader } : {};
 
     // 1. Fetch Order from Supabase (to check COD status or stored Gateway Session/Invoice ID)

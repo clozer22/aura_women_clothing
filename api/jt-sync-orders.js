@@ -20,7 +20,10 @@ export default async function handler(req, res) {
   try {
     ensureServerEnv();
     const authHeader = req.headers.authorization || req.headers.Authorization || '';
-    const hasServiceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+    const hasServiceRole = Boolean(
+      process.env.SUPABASE_SERVICE_ROLE_KEY &&
+      !process.env.SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_')
+    );
     const customHeaders = !hasServiceRole && authHeader.startsWith('Bearer ') ? { Authorization: authHeader } : {};
     const supabase = getSupabaseServerClient(null, customHeaders);
     if (!supabase) {
@@ -72,14 +75,14 @@ export default async function handler(req, res) {
       }
       targetOrders = data;
     } else {
-      // Sync all active orders with tracking numbers that are in transit
+      // Sync all active orders with tracking numbers that are awaiting collection or in transit
       const { data, error } = await supabase
         .from('orders')
         .select('*')
         .not('tracking_number', 'is', null)
-        .in('status', ['TO_SHIP', 'SHIPPED', 'TO_DELIVER'])
+        .in('status', ['TO_SHIP', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'SHIPPED', 'IN_TRANSIT', 'TO_DELIVER', 'OUT_FOR_DELIVERY', 'FAILED_TO_DELIVER'])
         .order('created_at', { ascending: false })
-        .limit(50);
+        .limit(100);
 
       if (error) {
         return res.status(500).json({ success: false, error: error.message });
@@ -104,6 +107,12 @@ export default async function handler(req, res) {
           newStatus = 'TO_DELIVER';
         } else if (jStatus === 'SHIPPED' || jStatus === 'IN_TRANSIT' || jStatus === 'PICKED_UP') {
           newStatus = 'SHIPPED';
+        } else if (jStatus === 'FAILED_TO_DELIVER') {
+          newStatus = 'FAILED_TO_DELIVER';
+        } else if (jStatus === 'RETURNED') {
+          newStatus = 'RETURNED';
+        } else if (jStatus === 'CANCELLED') {
+          newStatus = 'CANCELLED';
         }
 
         const latestCheckpoint = trackingData.checkpoints?.[trackingData.checkpoints.length - 1];

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { getSupabaseServerClient } from './_lib/supabaseServer.js';
 import { ensureServerEnv } from './_lib/envHelper.js';
 import { sendOutForDeliveryEmail } from './_lib/emailService.js';
-import { generateJtDigest, getJtConfig } from './_lib/jtExpress.js';
+import { generateJtDigest, getJtConfig, mapJtScanToOrderStatus } from './_lib/jtExpress.js';
 
 export default async function handler(req, res) {
   // CORS Preflight & Headers
@@ -105,15 +105,8 @@ export default async function handler(req, res) {
 
         if (!billcode) continue;
 
-        // Map J&T Scan Types to Aura Order Statuses:
-        let newStatus = null;
-        if (scanType.includes('SIGN') || scanType.includes('DELIVER') || scanType === '80' || desc.toLowerCase().includes('delivered')) {
-          newStatus = 'DELIVERED';
-        } else if (scanType.includes('SEND') || scanType.includes('DISPATCH') || scanType === '70' || desc.toLowerCase().includes('out for delivery')) {
-          newStatus = 'TO_DELIVER';
-        } else if (scanType.includes('GOT') || scanType.includes('PICK') || scanType.includes('ARRIV') || scanType.includes('DEPART') || scanType === '10' || scanType === '20') {
-          newStatus = 'SHIPPED';
-        }
+        // Map J&T Scan Types to Aura Order Statuses via canonical mapper:
+        const newStatus = mapJtScanToOrderStatus(scanType, desc);
 
         if (newStatus) {
           const updatePayload = {
@@ -143,6 +136,17 @@ export default async function handler(req, res) {
 
             if (matchedOrders?.length) {
               for (const ord of matchedOrders) {
+                // Restore inventory if courier pushed CANCELLED or RETURNED and stock is still deducted
+                if (
+                  (newStatus === 'CANCELLED' || newStatus === 'RETURNED') &&
+                  ord.inventory_deducted !== false &&
+                  Array.isArray(ord.items)
+                ) {
+                  try {
+                    await supabase.rpc('restore_product_inventory', { p_items: ord.items });
+                  } catch (_) {}
+                }
+
                 let payload = ord.shipment_payload || {};
                 let emailSent = false;
 
@@ -162,11 +166,29 @@ export default async function handler(req, res) {
                   }
                 }
 
+                const auditEntry = {
+                  name: 'J&T Express Push Webhook',
+                  email: 'api@jtexpress.ph',
+                  role: 'System / Logistics',
+                  action: `J&T Express scan "${scanType}" updated order status to ${newStatus}${desc ? ` (${desc})` : ''}`,
+                  timestamp: new Date().toISOString(),
+                };
+                const existingAudit = Array.isArray(ord.audit_trail) ? ord.audit_trail : [];
+
                 const isCodOrder = (ord.payment_method || '').toUpperCase() === 'COD';
                 const fullUpdate = {
                   ...updatePayload,
                   shipment_payload: payload,
-                  ...(isCodOrder && newStatus === 'DELIVERED' ? { payment_status: 'PAID' } : {}),
+                  audit_trail: [auditEntry, ...existingAudit].slice(0, 50),
+                  last_touched_by: auditEntry,
+                  ...(newStatus === 'CANCELLED' || newStatus === 'RETURNED'
+                    ? { inventory_deducted: false }
+                    : {}),
+                  ...(isCodOrder && newStatus === 'DELIVERED'
+                    ? { payment_status: 'PAID' }
+                    : isCodOrder && newStatus === 'CANCELLED'
+                    ? { payment_status: 'CANCELLED' }
+                    : {}),
                 };
 
                 await supabase.from('orders').update(fullUpdate).eq('id', ord.id);

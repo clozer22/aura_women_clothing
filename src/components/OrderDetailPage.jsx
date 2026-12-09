@@ -72,7 +72,10 @@ export default function OrderDetailPage({
   const [cancelError, setCancelError] = useState(null);
   const [cancelSuccess, setCancelSuccess] = useState(false);
 
-  const isCancellable = ['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT'].includes((order?.status || '').toUpperCase());
+  const isCancellable =
+    ['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT'].includes(
+      (order?.status || '').toUpperCase()
+    ) && !order?.arranged_for_collection;
 
   const handleCustomerCancelOrder = async () => {
     setIsCancelling(true);
@@ -103,33 +106,7 @@ export default function OrderDetailPage({
       const fallbackPayStatus = wasPaid ? 'REFUND_PENDING' : 'CANCELLED';
 
       if (!res.ok || !data.success) {
-        // Direct authenticated Supabase fallback if serverless API returned an error
-        const auditEntry = {
-          name: order.customer_name || 'Customer',
-          email: user?.email || order.customer_email || '',
-          role: 'Customer',
-          action: `Order cancelled by customer. Reason: ${fullReason}`,
-          timestamp: new Date().toISOString(),
-        };
-        const updatedAudit = [auditEntry, ...(Array.isArray(order.audit_trail) ? order.audit_trail : [])].slice(0, 50);
-
-        const { error: directErr } = await supabase
-          .from('orders')
-          .update({
-            status: 'CANCELLED',
-            payment_status: fallbackPayStatus,
-            cancellation_reason: fullReason,
-            cancelled_by: 'CUSTOMER',
-            cancelled_at: new Date().toISOString(),
-            audit_trail: updatedAudit,
-            last_touched_by: auditEntry,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('order_reference', order.order_reference);
-
-        if (directErr) {
-          throw new Error(data.error || directErr.message || 'Failed to cancel order');
-        }
+        throw new Error(data.error || 'Failed to cancel order');
       }
 
       try {

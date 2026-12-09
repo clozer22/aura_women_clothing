@@ -69,32 +69,7 @@ export default function OrderHistory({ onBackToShop, onSelectOrder }) {
       const fallbackPayStatus = wasPaid ? 'REFUND_PENDING' : 'CANCELLED';
 
       if (!res.ok || !data.success) {
-        const auditEntry = {
-          name: cancellingOrder.customer_name || 'Customer',
-          email: user?.email || cancellingOrder.customer_email || '',
-          role: 'Customer',
-          action: `Order cancelled by customer. Reason: ${fullReason}`,
-          timestamp: new Date().toISOString(),
-        };
-        const updatedAudit = [auditEntry, ...(Array.isArray(cancellingOrder.audit_trail) ? cancellingOrder.audit_trail : [])].slice(0, 50);
-
-        const { error: directErr } = await supabase
-          .from('orders')
-          .update({
-            status: 'CANCELLED',
-            payment_status: fallbackPayStatus,
-            cancellation_reason: fullReason,
-            cancelled_by: 'CUSTOMER',
-            cancelled_at: new Date().toISOString(),
-            audit_trail: updatedAudit,
-            last_touched_by: auditEntry,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('order_reference', cancellingOrder.order_reference);
-
-        if (directErr) {
-          throw new Error(data.error || directErr.message || 'Failed to cancel order');
-        }
+        throw new Error(data.error || 'Failed to cancel order');
       }
 
       setOrders((prev) =>
@@ -743,7 +718,7 @@ export default function OrderHistory({ onBackToShop, onSelectOrder }) {
                       <div className="flex flex-wrap items-center gap-2">
                         {['PENDING', 'TO_SHIP', 'PROCESSING', 'UNPAID', 'AWAITING_SHIPMENT'].includes(
                           (order?.status || '').toUpperCase()
-                        ) && (
+                        ) && !order?.arranged_for_collection && (
                           <button
                             type="button"
                             onClick={(e) => {

@@ -1078,6 +1078,44 @@ export default function AdminPortal({
   const handleUpdateOrderStatus = async (orderId, newStatus, modifierInfo = null, additionalFields = {}) => {
     try {
       const existingOrder = ordersList.find(o => o.id === orderId);
+      const upperExisting = (existingOrder?.status || 'PENDING').toUpperCase();
+      const upperTarget = (newStatus || '').toUpperCase();
+
+      // Strict Production Fulfillment Lock:
+      // Once an order is in AWAITING_COLLECTION (or any J&T transit/terminal state),
+      // admins CANNOT manually change its status. Subsequent status updates come strictly from J&T Express.
+      const courierLockedStatuses = [
+        'AWAITING_COLLECTION',
+        'SHIPPED',
+        'IN_TRANSIT',
+        'TO_DELIVER',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'COMPLETED',
+        'RETURNED',
+        'REFUNDED',
+        'FAILED_TO_DELIVER',
+        'DELIVERY_FAILED',
+      ];
+      const isAlreadyInCollectionOrBeyond =
+        courierLockedStatuses.includes(upperExisting) ||
+        existingOrder?.arranged_for_collection === true;
+
+      if (isAlreadyInCollectionOrBeyond && upperTarget !== upperExisting) {
+        throw new Error(
+          'Order is already handed over to J&T Express Collection. Status updates are now strictly controlled by J&T Express scans.'
+        );
+      }
+
+      // Before collection, admins may only arrange shipment (AWAITING_COLLECTION) or cancel unarranged orders (CANCELLED)
+      if (!isAlreadyInCollectionOrBeyond && upperTarget !== upperExisting) {
+        const allowedAdminTargets = ['AWAITING_COLLECTION', 'CANCELLED'];
+        if (!allowedAdminTargets.includes(upperTarget)) {
+          throw new Error(
+            'Manual status overrides are disabled in production. Use "Arrange shipment" to book J&T Express collection.'
+          );
+        }
+      }
       const modifier = modifierInfo || {
         name: profile.name || session?.user?.email?.split('@')[0] || 'Administrator',
         email: session?.user?.email || '',

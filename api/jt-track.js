@@ -76,15 +76,21 @@ export default async function handler(req, res) {
     // 2. Call J&T Tracking Service
     const trackingData = await trackJtOrder(trackingNumber, ref || orderRecord?.order_reference || '', orderRecord);
 
-    // 3. Map order status based on J&T tracking
+    // 3. Map order status based on live J&T tracking
     const jStatus = (trackingData.status || '').toUpperCase();
-    let currentFulfillmentStatus = orderRecord?.status || 'SHIPPED';
+    let currentFulfillmentStatus = orderRecord?.status || 'TO_SHIP';
     if (jStatus === 'DELIVERED') {
       currentFulfillmentStatus = 'DELIVERED';
     } else if (jStatus === 'OUT_FOR_DELIVERY' || jStatus === 'TO_DELIVER') {
       currentFulfillmentStatus = 'TO_DELIVER';
     } else if (jStatus === 'SHIPPED' || jStatus === 'IN_TRANSIT' || jStatus === 'PICKED_UP') {
       currentFulfillmentStatus = 'SHIPPED';
+    } else if (jStatus === 'FAILED_TO_DELIVER') {
+      currentFulfillmentStatus = 'FAILED_TO_DELIVER';
+    } else if (jStatus === 'RETURNED') {
+      currentFulfillmentStatus = 'RETURNED';
+    } else if (jStatus === 'CANCELLED') {
+      currentFulfillmentStatus = 'CANCELLED';
     }
 
     // 4. Synchronize status with Supabase order record
