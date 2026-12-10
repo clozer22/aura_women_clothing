@@ -136,47 +136,58 @@ export function mapJtScanToOrderStatus(scanTypeRaw, descRaw) {
     return 'FAILED_TO_DELIVER';
   }
 
-  // 4. Delivered / Signed by recipient
+  // 4. Out for Delivery with local J&T rider (evaluated before DELIVERED so J&T scanType "Delivery" / "Delivering" / "OUT_FOR_DELIVERY" maps to TO_DELIVER)
+  if (
+    scan.includes('SEND') ||
+    scan.includes('DISPATCH') ||
+    scan.includes('OUT_FOR_DELIVERY') ||
+    scan.includes('OUT FOR DELIVERY') ||
+    scan.includes('ON_DELIVERY') ||
+    scan.includes('ON DELIVERY') ||
+    scan.includes('TO_DELIVER') ||
+    scan.includes('DELIVERING') ||
+    scan === 'DELIVERY' ||
+    scan === '70' ||
+    desc.includes('out for delivery') ||
+    desc.includes('on delivery') ||
+    desc.includes('delivering')
+  ) {
+    return 'TO_DELIVER';
+  }
+
+  // 5. Delivered / Signed by recipient
   if (
     scan.includes('SIGN') ||
     scan === 'DELIVERED' ||
-    scan.includes('DELIVER') ||
     scan === '80' ||
     /\bdelivered\b/.test(desc)
   ) {
     return 'DELIVERED';
   }
 
-  // 5. Out for Delivery with local J&T rider
-  if (
-    scan.includes('SEND') ||
-    scan.includes('DISPATCH') ||
-    scan.includes('OUT_FOR_DELIVERY') ||
-    scan.includes('TO_DELIVER') ||
-    scan === '70' ||
-    desc.includes('out for delivery') ||
-    desc.includes('delivering')
-  ) {
-    return 'TO_DELIVER';
-  }
-
   // 6. Picked up / Collected / Sorting Hub Arrival or Departure (moves AWAITING_COLLECTION -> SHIPPED)
   if (
     scan.includes('GOT') ||
     scan.includes('PICK') ||
+    scan.includes('ACCEPT') ||
     scan.includes('COLLECT') ||
     scan.includes('ARRIV') ||
     scan.includes('DEPART') ||
+    scan.includes('WAREHOUS') ||
+    scan.includes('BAG') ||
     scan.includes('SEAL') ||
     scan.includes('UNSEAL') ||
+    scan.includes('LOAD') ||
     scan.includes('TRANSIT') ||
     scan.includes('SHIPPED') ||
+    scan === '1' ||
     scan === '10' ||
     scan === '20' ||
     scan === '30' ||
     scan === '40' ||
     scan === '50' ||
-    scan === '60'
+    scan === '60' ||
+    desc.includes('picked up')
   ) {
     return 'SHIPPED';
   }

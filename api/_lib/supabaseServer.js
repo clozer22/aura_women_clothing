@@ -88,6 +88,4 @@ export async function verifyAdminSession(req, supabase) {
   return { isAuthorized: false, user, email: userEmail, error: 'Forbidden: Active administrator account required' };
 }
 
-  return { isAuthorized: false, user, error: 'Forbidden: Administrative privileges required' };
-}
 
