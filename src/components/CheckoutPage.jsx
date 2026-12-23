@@ -34,6 +34,10 @@ import {
   calculateCustomerTier,
 } from '../lib/customerRanking';
 import CustomerAuthModal from './CustomerAuthModal';
+import {
+  isEmailAllowedForCheckout,
+  CHECKOUT_MAINTENANCE_MESSAGE,
+} from '../lib/checkoutAccess';
 
 export default function CheckoutPage({
   checkoutItems = [],
@@ -793,6 +797,10 @@ export default function CheckoutPage({
 
   // Complete Order via Secure Serverless Payment API
   const handleCompleteOrder = async () => {
+    if (!isEmailAllowedForCheckout(user?.email)) {
+      setPaymentError(CHECKOUT_MAINTENANCE_MESSAGE);
+      return;
+    }
     if (selectedCheckoutItems.length === 0) {
       setPaymentError('Please select at least one available item to complete your order.');
       return;

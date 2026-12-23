@@ -3,6 +3,10 @@ import { getSupabaseServerClient } from './_lib/supabaseServer.js';
 import { PRODUCTS } from '../src/data/products.js';
 import { calculateShippingFee } from '../src/lib/shippingCalculator.js';
 import { ensureServerEnv } from './_lib/envHelper.js';
+import {
+  isEmailAllowedForCheckout,
+  CHECKOUT_MAINTENANCE_MESSAGE,
+} from '../src/lib/checkoutAccess.js';
 
 
 // Input sanitization against XSS and CSV/formula injection
@@ -132,9 +136,22 @@ export default async function handler(req, res) {
             error: 'Security mismatch: The order email must match your verified account email address.',
           });
         }
+
+        // Temporary live-testing gate: block order creation for non-allowlisted accounts
+        if (!isEmailAllowedForCheckout(authEmail, process.env.CHECKOUT_ALLOWED_EMAILS || '')) {
+          return res.status(503).json({
+            error: CHECKOUT_MAINTENANCE_MESSAGE,
+            maintenance: true,
+          });
+        }
       } catch (e) {
         return res.status(401).json({ error: 'Authentication verification failed.' });
       }
+    } else if (!isEmailAllowedForCheckout(cleanEmail, process.env.CHECKOUT_ALLOWED_EMAILS || '')) {
+      return res.status(503).json({
+        error: CHECKOUT_MAINTENANCE_MESSAGE,
+        maintenance: true,
+      });
     }
 
     // 4. Fetch Verified Prices from Database (Prevent Client-Side Price Tampering)

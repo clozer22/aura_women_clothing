@@ -178,7 +178,7 @@ export default function QuickViewModal({ product, onClose, onBuyNow, onOpenWishl
                   <span className="font-bold text-[#2C1E1B]">{product.rating || '4.9'}</span>
                 </div>
                 <span className="text-[#E8DCD7]">|</span>
-                <span className="text-[#705B56] font-medium">{product.solds || '120'} Sold</span>
+                <span className="text-[#705B56] font-medium">{Number(product.solds) || 0} Sold</span>
               </div>
 
               <div className="flex items-baseline gap-3 mb-4">

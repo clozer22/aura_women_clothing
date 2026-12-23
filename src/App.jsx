@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { AlertTriangle, X as CloseIcon } from 'lucide-react';
 import Navbar from './components/Navbar';
 import Hero from './components/Hero';
 import MarqueeTicker from './components/MarqueeTicker';
@@ -22,6 +23,11 @@ import LegalModal from './components/LegalModal';
 import CustomerLiveChat from './components/CustomerLiveChat';
 import LandingPromoToast from './components/LandingPromoToast';
 import { trackPageView, trackViewContent, trackInitiateCheckout } from './lib/metaPixel';
+import {
+  isEmailAllowedForCheckout,
+  CHECKOUT_MAINTENANCE_TITLE,
+  CHECKOUT_MAINTENANCE_MESSAGE,
+} from './lib/checkoutAccess';
 
 // Code-split route-level components for optimized INP and instant initial paint
 const AdminPortal = React.lazy(() => import('./components/AdminPortal'));
@@ -173,6 +179,7 @@ function MainApp() {
     }
   });
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [maintenanceModalOpen, setMaintenanceModalOpen] = useState(false);
   const [legalModalState, setLegalModalState] = useState({ isOpen: false, tab: 'privacy' });
 
   const handleOpenLegal = (tab = 'privacy') => {
@@ -498,13 +505,12 @@ function MainApp() {
       return;
     }
 
-    // Require login to checkout: guests can browse, but checking out triggers auth modal
-    if (!user) {
+    // Temporary live-testing gate: only allowlisted tester email(s) can proceed to checkout
+    if (!isEmailAllowedForCheckout(user?.email)) {
       setPendingCheckoutItems(validItems);
       setWishlistDrawerOpen(false);
       setSelectedProduct(null);
-      setAuthModalOpen(true);
-      showToast('Please sign in or create an account to proceed to checkout.');
+      setMaintenanceModalOpen(true);
       return;
     }
 
@@ -659,12 +665,45 @@ function MainApp() {
     </div>
   );
 
-  // Render full-screen Checkout View (Guarded: login required)
+  // Render full-screen Checkout View (Guarded: maintenance allowlist + login required)
   if (currentView === 'checkout') {
-    if (!user) {
-      return renderCustomerAuthGuard(
-        'Sign In to Checkout',
-        'Please sign in with Google or your email account to proceed with your checkout and track your order.'
+    if (!isEmailAllowedForCheckout(user?.email)) {
+      return (
+        <div className="min-h-screen bg-[#FAF5F2] flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E8DCD7] p-8 max-w-md w-full text-center shadow-xl">
+            <div className="w-12 h-12 mx-auto mb-4 bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <span className="text-[10px] font-brand uppercase tracking-[0.25em] text-amber-700 font-bold block mb-1.5">
+              SYSTEM NOTICE • UNDER MAINTENANCE
+            </span>
+            <h2 className="font-brand text-2xl text-[#2C1E1B] mb-2.5">{CHECKOUT_MAINTENANCE_TITLE}</h2>
+            <p className="text-xs text-[#705B56] mb-6 leading-relaxed">
+              {CHECKOUT_MAINTENANCE_MESSAGE}
+            </p>
+            {user?.email && (
+              <p className="text-[11px] text-[#705B56] bg-[#FAF7F5] border border-[#E8DCD7] px-3 py-2 mb-5">
+                Signed in as <strong className="text-[#2C1E1B]">{user.email}</strong> — ordering is temporarily restricted while live fulfillment testing is in progress.
+              </p>
+            )}
+            <div className="flex flex-col sm:flex-row gap-3">
+              <button
+                onClick={navigateToHome}
+                className="flex-1 py-3 bg-[#2C1E1B] text-white text-xs font-bold uppercase tracking-wider hover:bg-[#B86B60] transition-colors cursor-pointer"
+              >
+                Return to Shop
+              </button>
+              {!user && (
+                <button
+                  onClick={() => setAuthModalOpen(true)}
+                  className="flex-1 py-3 border border-[#2C1E1B] text-xs font-bold uppercase tracking-wider text-[#2C1E1B] hover:bg-[#FAF5F2] transition-colors cursor-pointer"
+                >
+                  Tester Sign In
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       );
     }
 
@@ -904,18 +943,102 @@ function MainApp() {
       <CustomerAuthModal
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
-        onSuccess={() => {
+        onSuccess={async () => {
           showToast('Welcome to Aura');
           if (pendingCheckoutItems && pendingCheckoutItems.length > 0) {
-            const items = [...pendingCheckoutItems];
-            setPendingCheckoutItems(null);
-            setCheckoutItems(items);
-            setCurrentView('checkout');
-            window.history.pushState(null, '', '/checkout');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            let freshEmail = user?.email || '';
+            try {
+              const { data } = await supabase.auth.getUser();
+              if (data?.user?.email) freshEmail = data.user.email;
+            } catch (_) {}
+
+            if (isEmailAllowedForCheckout(freshEmail)) {
+              const items = [...pendingCheckoutItems];
+              setPendingCheckoutItems(null);
+              setMaintenanceModalOpen(false);
+              setCheckoutItems(items);
+              try {
+                localStorage.setItem('aura_active_checkout_items', JSON.stringify(items));
+              } catch (_) {}
+              setCurrentView('checkout');
+              window.history.pushState(null, '', '/checkout');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            } else {
+              setPendingCheckoutItems(null);
+              setMaintenanceModalOpen(true);
+            }
           }
         }}
       />
+
+      {/* Checkout Under Maintenance Modal */}
+      <AnimatePresence>
+        {maintenanceModalOpen && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-[#2C1E1B]/60 backdrop-blur-sm"
+              onClick={() => setMaintenanceModalOpen(false)}
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ duration: 0.2 }}
+              className="relative bg-white border border-[#E8DCD7] p-7 sm:p-8 max-w-md w-full text-center shadow-2xl z-10"
+            >
+              <button
+                type="button"
+                onClick={() => setMaintenanceModalOpen(false)}
+                className="absolute top-4 right-4 p-1.5 text-[#705B56] hover:text-[#2C1E1B] hover:bg-[#FAF7F5] transition-colors cursor-pointer"
+                aria-label="Close notice"
+              >
+                <CloseIcon className="w-4 h-4" />
+              </button>
+
+              <div className="w-12 h-12 mx-auto mb-4 bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+
+              <span className="text-[10px] font-brand uppercase tracking-[0.25em] text-amber-700 font-bold block mb-1.5">
+                UNDER MAINTENANCE
+              </span>
+
+              <h3 className="font-brand text-xl sm:text-2xl text-[#2C1E1B] mb-2.5">
+                {CHECKOUT_MAINTENANCE_TITLE}
+              </h3>
+
+              <p className="text-xs text-[#705B56] leading-relaxed mb-6">
+                {CHECKOUT_MAINTENANCE_MESSAGE}
+              </p>
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  onClick={() => setMaintenanceModalOpen(false)}
+                  className="flex-1 py-3.5 px-5 bg-[#2C1E1B] text-white text-xs font-bold uppercase tracking-[0.15em] hover:bg-[#B86B60] transition-colors cursor-pointer"
+                >
+                  Continue Browsing
+                </button>
+                {!user && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMaintenanceModalOpen(false);
+                      setAuthModalOpen(true);
+                    }}
+                    className="py-3.5 px-4 border border-[#E8DCD7] text-[11px] font-bold uppercase tracking-wider text-[#705B56] hover:text-[#2C1E1B] hover:border-[#2C1E1B] transition-colors cursor-pointer"
+                  >
+                    Tester Sign In
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Interactive Cookie Consent Banner */}
       <CookieConsentBanner onOpenLegal={handleOpenLegal} />

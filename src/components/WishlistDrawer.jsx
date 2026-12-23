@@ -9,8 +9,12 @@ import {
 } from '../lib/wishlistManager';
 import { getCachedProducts } from '../lib/productCache';
 import { PRODUCTS } from '../data/products';
+import { useAuth } from '../context/AuthContext';
+import { isEmailAllowedForCheckout } from '../lib/checkoutAccess';
 
 export default function WishlistDrawer({ isOpen, onClose, onProceedToCheckout }) {
+  const { user } = useAuth();
+  const isCheckoutAllowed = isEmailAllowedForCheckout(user?.email);
   const [items, setItems] = useState(getWishlist());
   const [selectedIds, setSelectedIds] = useState([]);
   const [hasInitialized, setHasInitialized] = useState(false);
@@ -378,6 +382,16 @@ export default function WishlistDrawer({ isOpen, onClose, onProceedToCheckout })
                     <span>₱{total.toLocaleString()}</span>
                   </div>
                 </div>
+
+                {/* Temporary Maintenance Notice for Non-Allowlisted Shoppers */}
+                {!isCheckoutAllowed && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span className="text-[11px] leading-relaxed">
+                      <strong>Checkout Under Maintenance:</strong> Ordering is temporarily paused while our team completes live courier testing.
+                    </span>
+                  </div>
+                )}
 
                 <button
                   disabled={selectedItems.length === 0}
