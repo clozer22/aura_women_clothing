@@ -3,7 +3,14 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Sparkles, Copy, Check, X, Tag } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
 import { useAuth } from '../context/AuthContext';
-import { RANK_VOUCHER_CATALOG, calculateCustomerTier } from '../lib/customerRanking';
+import {
+  RANK_VOUCHER_CATALOG,
+  MAX_PROMO_PERCENTAGE,
+  calculateCustomerTier,
+  isDeliveredOrderForRank,
+  isOrderLockingVoucher,
+  inferPromoRequiredTier,
+} from '../lib/customerRanking';
 
 const LOCAL_STORAGE_KEY = 'aura_custom_vouchers';
 
@@ -60,24 +67,8 @@ export default function LandingPromoToast({ onSelectPromo }) {
         console.warn('Could not query Supabase promotions:', e);
       }
 
-      // 2. Fallback / Merge with local storage custom vouchers
-      let localPromos = [];
-      try {
-        const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (raw) {
-          localPromos = JSON.parse(raw);
-        }
-      } catch (e) {
-        console.warn('Could not read local vouchers:', e);
-      }
-
-      // Combine, prioritizing Supabase entries
+      // Use strictly verified Supabase promotions (never untrusted localStorage entries)
       const promoMap = new Map();
-      localPromos.forEach((p) => {
-        if (p.is_active !== false) {
-          promoMap.set(p.code?.toUpperCase(), p);
-        }
-      });
       supaPromos.forEach((p) => {
         if (p.is_active !== false) {
           promoMap.set(p.code?.toUpperCase(), p);
@@ -86,8 +77,9 @@ export default function LandingPromoToast({ onSelectPromo }) {
 
       const allPromos = Array.from(promoMap.values());
 
-      // Determine logged-in customer's rank & already-used vouchers (only when authenticated)
+      // Determine logged-in customer's DELIVERED rank & already-used vouchers
       let totalItemsOrdered = 0;
+      let hasAnyPastOrder = false;
       let customerTier = null;
       const usedCodes = new Set();
 
@@ -100,15 +92,17 @@ export default function LandingPromoToast({ onSelectPromo }) {
 
           if (Array.isArray(userOrders)) {
             userOrders.forEach((ord) => {
-              const st = (ord.status || '').toUpperCase();
-              if (['CANCELLED', 'RETURNED', 'REFUNDED'].includes(st)) return;
+              if (!isOrderLockingVoucher(ord)) return;
+              hasAnyPastOrder = true;
               if (ord.promo_code) {
                 usedCodes.add(String(ord.promo_code).trim().toUpperCase());
               }
-              if (Array.isArray(ord.items) && ord.items.length > 0) {
-                totalItemsOrdered += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
-              } else {
-                totalItemsOrdered += 1;
+              if (isDeliveredOrderForRank(ord)) {
+                if (Array.isArray(ord.items) && ord.items.length > 0) {
+                  totalItemsOrdered += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
+                } else {
+                  totalItemsOrdered += 1;
+                }
               }
             });
           }
@@ -118,28 +112,35 @@ export default function LandingPromoToast({ onSelectPromo }) {
         } catch (e) {}
       }
 
-      // Filter valid non-expired promos and strictly gate rank vouchers by login + earned tier
+      // Filter valid non-expired promos and strictly gate rank vouchers by login + earned DELIVERED tier
       const validPromos = allPromos.filter((p) => {
         if (!p.code || p.is_active === false) return false;
         const upperCode = String(p.code).trim().toUpperCase();
+
+        // Hide any misconfigured percentage promo > 50%
+        const discVal = Number(p.discount_value) || 0;
+        if (discVal <= 0 || (p.discount_type === 'percentage' && discVal > MAX_PROMO_PERCENTAGE)) {
+          return false;
+        }
 
         if (p.expires_at) {
           const expDate = new Date(p.expires_at);
           if (expDate <= now) return false;
         }
 
-        if (isRankVoucherCode(upperCode, p.promo_type)) {
-          // Never show rank/tier vouchers to logged-out visitors or users with 0 ordered items
-          if (!user?.id || !customerTier || totalItemsOrdered <= 0) return false;
-          if (usedCodes.has(upperCode)) return false;
+        if (usedCodes.has(upperCode)) return false;
+        if (upperCode === 'WELCOME50' && hasAnyPastOrder) return false;
 
+        const requiredTier = inferPromoRequiredTier(upperCode, RANK_VOUCHER_CATALOG[upperCode]?.tier || p.tier);
+        if (requiredTier) {
+          if (!user?.id || !customerTier || totalItemsOrdered <= 0) return false;
+          if (requiredTier !== customerTier) return false;
           const rankMeta = RANK_VOUCHER_CATALOG[upperCode];
-          if (rankMeta) {
-            if (rankMeta.tier !== customerTier) return false;
-            if (rankMeta.min_historical_items && totalItemsOrdered < Number(rankMeta.min_historical_items)) {
-              return false;
-            }
+          if (rankMeta?.min_historical_items && totalItemsOrdered < Number(rankMeta.min_historical_items)) {
+            return false;
           }
+        } else if (isRankVoucherCode(upperCode, p.promo_type)) {
+          if (!user?.id) return false;
         }
 
         return true;

@@ -34,6 +34,8 @@ import {
   getCustomerTierBenefits,
   calculateCustomerTier,
   getTierProgress,
+  isDeliveredOrderForRank,
+  isOrderLockingVoucher,
 } from '../lib/customerRanking';
 import {
   getRegions,
@@ -201,17 +203,19 @@ export default function CustomerProfilePage({ onBackToShop, onNavigateOrders, in
           let itemsCount = 0;
           const usedSet = new Set();
           data.forEach((ord) => {
-            const st = (ord.status || '').toUpperCase();
-            if (['CANCELLED', 'RETURNED', 'REFUNDED'].includes(st)) return;
+            if (!isOrderLockingVoucher(ord)) return;
 
             if (ord.promo_code) {
               usedSet.add(String(ord.promo_code).trim().toUpperCase());
             }
 
-            if (Array.isArray(ord.items) && ord.items.length > 0) {
-              itemsCount += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
-            } else {
-              itemsCount += 1;
+            // Strictly count ONLY physically DELIVERED orders toward earned rank & milestones
+            if (isDeliveredOrderForRank(ord)) {
+              if (Array.isArray(ord.items) && ord.items.length > 0) {
+                itemsCount += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
+              } else {
+                itemsCount += 1;
+              }
             }
           });
           setTotalItemsOrdered(itemsCount);

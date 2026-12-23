@@ -19,9 +19,7 @@ export default function CartDrawer({ isOpen, onClose, cartItems, onUpdateQuantit
 
   const handleApplyPromo = (e) => {
     e.preventDefault();
-    if (promoCode.trim().toUpperCase() === 'AURA10' || promoCode.trim() !== '') {
-      setDiscountApplied(true);
-    }
+    setDiscountApplied(false);
   };
 
   const handleCheckout = () => {

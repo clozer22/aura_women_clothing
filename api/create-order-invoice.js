@@ -7,6 +7,15 @@ import {
   isEmailAllowedForCheckout,
   CHECKOUT_MAINTENANCE_MESSAGE,
 } from '../src/lib/checkoutAccess.js';
+import {
+  RANK_VOUCHER_CATALOG,
+  MAX_PROMO_PERCENTAGE,
+  isDeliveredOrderForRank,
+  isOrderLockingVoucher,
+  inferPromoRequiredTier,
+  getManilaMonthAndYear,
+  computeSafePromoDiscount,
+} from '../src/lib/customerRanking.js';
 
 
 // Input sanitization against XSS and CSV/formula injection
@@ -216,73 +225,89 @@ export default async function handler(req, res) {
       });
     }
 
-    // 6. Server-Side Promo Code Validation & Computation (Strictly One-Time Use Per Customer)
+    // 6. Server-Side Promo Code Validation & Computation (Strictly One-Time Use Per Customer / Email / Phone)
     let verifiedDiscount = 0;
     let verifiedPromoCode = null;
     const orderTotalItemsCount = verifiedItems.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0);
 
-    // Official Atelier Rank Vouchers (All fixed PHP discounts, strictly one-time use per customer)
+    // Official Atelier Rank & Store Vouchers (All fixed PHP discounts, strictly one-time use per customer)
     const PRESET_VOUCHERS = {
-      // Tier 1: AURA Muse (1–5 items | Entry Membership)
-      MUSEBDAY50: { code: 'MUSEBDAY50', discount_type: 'fixed', discount_value: 50, min_order_value: 0, min_order_items: 1, min_historical_items: 1, is_active: true },
-      MUSELOYAL30: { code: 'MUSELOYAL30', discount_type: 'fixed', discount_value: 30, min_order_value: 0, min_order_items: 3, min_historical_items: 0, is_active: true },
-      MUSE50: { code: 'MUSE50', discount_type: 'fixed', discount_value: 50, min_order_value: 999, min_order_items: 1, min_historical_items: 0, is_active: true },
-
-      // Tier 2: AURA Icon (6–14 items | VIP Membership)
-      ICONBDAY100: { code: 'ICONBDAY100', discount_type: 'fixed', discount_value: 100, min_order_value: 0, min_order_items: 1, min_historical_items: 6, is_active: true },
-      ICONLOYAL50: { code: 'ICONLOYAL50', discount_type: 'fixed', discount_value: 50, min_order_value: 0, min_order_items: 4, min_historical_items: 6, is_active: true },
-      ICON100: { code: 'ICON100', discount_type: 'fixed', discount_value: 100, min_order_value: 1299, min_order_items: 1, min_historical_items: 6, is_active: true },
-      ICON10ITEMS50: { code: 'ICON10ITEMS50', discount_type: 'fixed', discount_value: 50, min_order_value: 0, min_order_items: 1, min_historical_items: 10, is_active: true },
-
-      // Tier 3: AURA Royal (16+ items | Elite Membership)
-      ROYALBDAY200: { code: 'ROYALBDAY200', discount_type: 'fixed', discount_value: 200, min_order_value: 0, min_order_items: 1, min_historical_items: 15, is_active: true },
-      ROYALLOYAL100: { code: 'ROYALLOYAL100', discount_type: 'fixed', discount_value: 100, min_order_value: 0, min_order_items: 6, min_historical_items: 15, is_active: true },
-      ROYAL300: { code: 'ROYAL300', discount_type: 'fixed', discount_value: 300, min_order_value: 1999, min_order_items: 1, min_historical_items: 15, is_active: true },
-      ROYAL10ITEMS100: { code: 'ROYAL10ITEMS100', discount_type: 'fixed', discount_value: 100, min_order_value: 0, min_order_items: 1, min_historical_items: 10, is_active: true },
-
-      // General Store Vouchers
+      ...RANK_VOUCHER_CATALOG,
       AURA100: { code: 'AURA100', discount_type: 'fixed', discount_value: 100, min_order_value: 800, min_order_items: 1, min_historical_items: 0, is_active: true },
-      WELCOME50: { code: 'WELCOME50', discount_type: 'fixed', discount_value: 50, min_order_value: 500, min_order_items: 1, min_historical_items: 0, is_active: true },
+      WELCOME50: { code: 'WELCOME50', discount_type: 'fixed', discount_value: 50, min_order_value: 500, min_order_items: 1, min_historical_items: 0, first_order_only: true, is_active: true },
     };
 
     let promoRecord = null;
 
     if (promoCode && typeof promoCode === 'string' && promoCode.trim()) {
       const cleanCode = promoCode.trim().toUpperCase().slice(0, 30);
+      if (!/^[A-Z0-9._-]+$/.test(cleanCode)) {
+        return res.status(400).json({ error: 'Invalid promotion code format.' });
+      }
+
       try {
-        // 6a. Enforce One-Time-Only Per Customer & Compute Customer's Historical Purchased Items
+        // 6a. Enforce One-Time-Only Per User / Email / Phone & Compute DELIVERED Historical Items
         let customerHistoricalItems = 0;
-        if (supabase && (verifiedUserId || cleanEmail)) {
-          let historyQuery = supabase
+        let lockingPastOrders = [];
+
+        if (supabase && (verifiedUserId || cleanEmail || cleanPhone)) {
+          const orClauses = [];
+          if (verifiedUserId) orClauses.push(`user_id.eq.${verifiedUserId}`);
+          if (cleanEmail) orClauses.push(`customer_email.ilike.${cleanEmail}`);
+          if (cleanPhone) orClauses.push(`customer_phone.eq.${cleanPhone}`);
+
+          const { data: pastOrders } = await supabase
             .from('orders')
-            .select('id, items, promo_code, status, payment_status');
+            .select('id, user_id, customer_email, customer_phone, items, promo_code, status, payment_status, created_at')
+            .or(orClauses.join(','));
 
-          if (verifiedUserId && cleanEmail) {
-            historyQuery = historyQuery.or(`user_id.eq.${verifiedUserId},customer_email.ilike.${cleanEmail}`);
-          } else if (verifiedUserId) {
-            historyQuery = historyQuery.eq('user_id', verifiedUserId);
-          } else {
-            historyQuery = historyQuery.ilike('customer_email', cleanEmail);
-          }
-
-          const { data: pastOrders } = await historyQuery;
           if (Array.isArray(pastOrders)) {
-            const activePastOrders = pastOrders.filter(
-              (o) => !['CANCELLED', 'RETURNED', 'REFUNDED'].includes((o.status || '').toUpperCase())
-            );
+            lockingPastOrders = pastOrders.filter((o) => isOrderLockingVoucher(o));
 
-            // Check if customer already redeemed this voucher code in any non-cancelled order
-            const alreadyUsed = activePastOrders.some(
+            // 1. Block one-time voucher reuse across same user_id, email, OR recipient phone number (anti-burner account farming)
+            const alreadyUsed = lockingPastOrders.some(
               (o) => (o.promo_code || '').trim().toUpperCase() === cleanCode
             );
             if (alreadyUsed) {
               return res.status(400).json({
-                error: `Voucher "${cleanCode}" has already been used on your account. Each voucher is valid for one-time use only.`,
+                error: `Voucher "${cleanCode}" has already been used on your account or mobile number. Each voucher is valid for one-time use only.`,
               });
             }
 
-            // Sum historical items purchased by customer
-            customerHistoricalItems = activePastOrders.reduce((acc, ord) => {
+            // 2. First-order-only check for WELCOME50
+            if (cleanCode === 'WELCOME50' && lockingPastOrders.length > 0) {
+              return res.status(400).json({
+                error: 'Voucher "WELCOME50" is exclusively valid for first-time customer orders.',
+              });
+            }
+
+            // 3. Max 1 Birthday Voucher redemption per calendar year (Asia/Manila) across user / email / phone
+            if (cleanCode.includes('BDAY')) {
+              const { year: currentYear } = getManilaMonthAndYear();
+              const usedBdayThisYear = lockingPastOrders.some((o) => {
+                const usedCode = (o.promo_code || '').trim().toUpperCase();
+                if (!usedCode.includes('BDAY')) return false;
+                if (!o.created_at) return true;
+                const { year: ordYear } = getManilaMonthAndYear(new Date(o.created_at));
+                return ordYear === currentYear;
+              });
+              if (usedBdayThisYear) {
+                return res.status(400).json({
+                  error: 'You have already redeemed a Birthday Voucher this year. Only one Birthday Voucher can be claimed per year.',
+                });
+              }
+            }
+
+            // 4. Sum ONLY physically DELIVERED items belonging to this authenticated account for VIP Rank & Milestones
+            // (Prevents placing fake unpaid COD orders to farm Icon/Royal vouchers!)
+            const accountDeliveredOrders = pastOrders.filter((o) => {
+              if (!isDeliveredOrderForRank(o)) return false;
+              const matchesUser = verifiedUserId && o.user_id === verifiedUserId;
+              const matchesEmail = cleanEmail && String(o.customer_email || '').trim().toLowerCase() === cleanEmail;
+              return matchesUser || matchesEmail;
+            });
+
+            customerHistoricalItems = accountDeliveredOrders.reduce((acc, ord) => {
               if (Array.isArray(ord.items) && ord.items.length > 0) {
                 return acc + ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
               }
@@ -301,35 +326,32 @@ export default async function handler(req, res) {
             .maybeSingle();
 
           if (!promoErr && data) {
+            const presetMeta = PRESET_VOUCHERS[cleanCode];
             promo = {
               ...(promo || {}),
               ...data,
-              min_order_value:
-                PRESET_VOUCHERS[cleanCode]?.min_order_value !== undefined
-                  ? PRESET_VOUCHERS[cleanCode].min_order_value
-                  : data.min_order_value,
-              min_order_items: PRESET_VOUCHERS[cleanCode]?.min_order_items || 1,
-              min_historical_items: PRESET_VOUCHERS[cleanCode]?.min_historical_items || 0,
-              tier: PRESET_VOUCHERS[cleanCode]?.tier || null,
+              // Canonical preset security rules can NEVER be weakened by stale DB rows
+              ...(presetMeta
+                ? {
+                    discount_type: presetMeta.discount_type,
+                    discount_value: Math.min(Number(data.discount_value) || presetMeta.discount_value, presetMeta.discount_value),
+                    min_order_value: Math.max(Number(data.min_order_value) || 0, presetMeta.min_order_value || 0),
+                    min_order_items: presetMeta.min_order_items || 1,
+                    min_historical_items: presetMeta.min_historical_items || 0,
+                    tier: presetMeta.tier || null,
+                  }
+                : {}),
             };
           }
-        }
-
-        // Attach tier from PRESET_VOUCHERS if matched
-        if (promo && !promo.tier && PRESET_VOUCHERS[cleanCode]) {
-          const tierByPrefix = cleanCode.startsWith('ROYAL')
-            ? 'AURA Royal'
-            : cleanCode.startsWith('ICON')
-            ? 'AURA Icon'
-            : cleanCode.startsWith('MUSE')
-            ? 'AURA Muse'
-            : null;
-          if (tierByPrefix) promo.tier = tierByPrefix;
         }
 
         if (!promo) {
           return res.status(400).json({ error: `Promo code "${cleanCode}" is invalid.` });
         }
+
+        // Always enforce VIP tier by prefix (`ROYAL*`, `ICON*`, `MUSE*`) even for custom database codes
+        promo.tier = inferPromoRequiredTier(cleanCode, promo.tier);
+
         if (!promo.is_active) {
           return res.status(400).json({ error: `Promo code "${cleanCode}" is no longer active.` });
         }
@@ -340,50 +362,65 @@ export default async function handler(req, res) {
           return res.status(400).json({ error: `Promo code "${cleanCode}" has reached its maximum usage limit.` });
         }
 
-        // Enforce Tier / Rank Requirement (AURA Muse: 1+, AURA Icon: 6+, AURA Royal: 16+)
+        // Hard sanity guardrail: reject any misconfigured percentage promo > 50% (blocks 100% free-order exploits like WINTER20)
+        const rawDiscountVal = Number(promo.discount_value) || 0;
+        if (rawDiscountVal <= 0) {
+          return res.status(400).json({ error: `Promo code "${cleanCode}" has an invalid discount value.` });
+        }
+        if (promo.discount_type === 'percentage' && rawDiscountVal > MAX_PROMO_PERCENTAGE) {
+          return res.status(400).json({
+            error: `Promo code "${cleanCode}" exceeds the maximum allowed percentage discount (${MAX_PROMO_PERCENTAGE}%) and cannot be applied.`,
+          });
+        }
+
+        // Enforce Tier / Rank Requirement (AURA Muse: 1+, AURA Icon: 6+, AURA Royal: 16+ DELIVERED items)
         const tierMinMap = { 'AURA Muse': 1, 'AURA Icon': 6, 'AURA Royal': 16 };
         const requiredTierItems = promo.tier ? (tierMinMap[promo.tier] || 0) : 0;
         if (requiredTierItems > 0 && customerHistoricalItems < requiredTierItems) {
           return res.status(400).json({
-            error: `Voucher "${cleanCode}" is exclusive to ${promo.tier} members (${requiredTierItems}+ purchased items required; your account has ${customerHistoricalItems}).`,
+            error: `Voucher "${cleanCode}" is exclusive to ${promo.tier} members (${requiredTierItems}+ delivered items required; your account has ${customerHistoricalItems}).`,
           });
         }
 
-        // Enforce Tier / Milestone Historical Item Requirement (strictly based on purchased items)
+        // Enforce Milestone Historical Item Requirement (strictly based on DELIVERED items)
         if (
           promo.min_historical_items &&
           Number(promo.min_historical_items) > 0 &&
           customerHistoricalItems < Number(promo.min_historical_items)
         ) {
           return res.status(400).json({
-            error: `Voucher "${cleanCode}" requires at least ${promo.min_historical_items} purchased items on your account (Current: ${customerHistoricalItems}).`,
+            error: `Voucher "${cleanCode}" requires at least ${promo.min_historical_items} delivered items on your account (Current: ${customerHistoricalItems}).`,
           });
         }
 
-        // Enforce Birthday Voucher Eligibility (Birthdate must be set & birth month must match)
-        if (cleanCode.includes('BDAY') && supabase && verifiedUserId) {
+        // Enforce Birthday Voucher Eligibility (Immutable profile birthdate + Manila birth month check)
+        if (cleanCode.includes('BDAY')) {
+          if (!supabase || !verifiedUserId) {
+            return res.status(400).json({ error: 'Authentication required to verify Birthday Voucher eligibility.' });
+          }
           const { data: profData } = await supabase
             .from('user_profiles')
             .select('birthdate')
             .eq('id', verifiedUserId)
             .maybeSingle();
 
-          const bdayStr = profData?.birthdate || authUser?.user_metadata?.birthdate || null;
+          const bdayStr = profData?.birthdate || null;
           if (!bdayStr) {
             return res.status(400).json({
               error: `Please set your birthdate in your Profile first to claim Birthday Voucher "${cleanCode}".`,
             });
           }
-          const birthMonth = new Date(`${bdayStr}T00:00:00`).getMonth();
-          const currentMonth = new Date().getMonth();
-          if (birthMonth !== currentMonth) {
+          const parsedBday = new Date(`${bdayStr}T00:00:00Z`);
+          const birthMonth = parsedBday.getUTCMonth();
+          const { month: currentManilaMonth } = getManilaMonthAndYear();
+          if (Number.isNaN(birthMonth) || birthMonth !== currentManilaMonth) {
             return res.status(400).json({
               error: `Birthday Voucher "${cleanCode}" can only be redeemed during your birth month.`,
             });
           }
         }
 
-        // Enforce Loyalty Minimum Items in Current Order (e.g. 3 items for Muse, 4 for Icon, 6 for Royal)
+        // Enforce Loyalty Minimum Items in Current Order (3 for Muse, 4 for Icon, 6 for Royal)
         if (
           promo.min_order_items &&
           Number(promo.min_order_items) > 1 &&
@@ -394,19 +431,21 @@ export default async function handler(req, res) {
           });
         }
 
-        // Enforce Minimum Spend Requirement (e.g. ₱999 for MUSE50, ₱1,299 for ICON100, ₱1,999 for ROYAL300)
-        if (promo.min_order_value && Number(promo.min_order_value) > 0 && verifiedSubtotal < Number(promo.min_order_value)) {
+        // Enforce Minimum Spend Requirement (at least 2x fixed discount value so no order is ever < 50% of item value)
+        const effectiveMinOrderValue = Math.max(
+          Number(promo.min_order_value) || 0,
+          promo.discount_type !== 'percentage' ? Math.round(rawDiscountVal * 2) : 0
+        );
+        if (effectiveMinOrderValue > 0 && verifiedSubtotal < effectiveMinOrderValue) {
           return res.status(400).json({
-            error: `Voucher "${cleanCode}" requires a minimum spend of ₱${Number(promo.min_order_value).toLocaleString()}.`,
+            error: `Voucher "${cleanCode}" requires a minimum item spend of ₱${effectiveMinOrderValue.toLocaleString()}.`,
           });
         }
 
-        if (promo.discount_type === 'percentage') {
-          verifiedDiscount = Math.round((verifiedSubtotal * Number(promo.discount_value)) / 100);
-        } else {
-          verifiedDiscount = Math.round(Number(promo.discount_value) || 0);
+        verifiedDiscount = computeSafePromoDiscount(promo, verifiedSubtotal);
+        if (verifiedDiscount <= 0) {
+          return res.status(400).json({ error: `Promo code "${cleanCode}" is not applicable to this order subtotal.` });
         }
-        verifiedDiscount = Math.min(verifiedDiscount, verifiedSubtotal);
         verifiedPromoCode = cleanCode;
         promoRecord = promo;
       } catch (err) {
@@ -430,11 +469,28 @@ export default async function handler(req, res) {
 
     // 8. Special Handling for Cash on Delivery (COD)
     if (paymentMethod === 'COD') {
-      // Enforce strict limit: 1,000 PHP and below
-      if (totalAmount > 1000) {
+      // Enforce strict COD risk cap on BOTH final total (<= ₱1,000) and pre-discount garment value (<= ₱1,200)
+      if (totalAmount > 1000 || verifiedSubtotal > 1200) {
         return res.status(400).json({
-          error: 'Cash on Delivery (COD) is strictly available for orders with a total of ₱1,000 or below. Please select an e-wallet or credit/debit card.',
+          error: 'Cash on Delivery (COD) is strictly available for orders up to ₱1,000 total (max ₱1,200 pre-discount basket).',
         });
+      }
+
+      // Atomically claim limited-use promotion slot BEFORE recording order to prevent concurrent double-spend
+      if (supabase && promoRecord?.id) {
+        try {
+          const { data: promoClaimed, error: promoClaimErr } = await supabase.rpc('increment_promo_usage', {
+            p_promo_id: promoRecord.id,
+          });
+          if (promoClaimErr || promoClaimed === false) {
+            return res.status(400).json({
+              error: `Promo code "${verifiedPromoCode}" is no longer available or has reached its maximum usage limit.`,
+            });
+          }
+        } catch (pErr) {
+          console.warn('[Create Order] Atomic promo usage check error:', pErr.message);
+          return res.status(400).json({ error: 'Unable to claim promotion code right now. Please try again.' });
+        }
       }
 
       // Store Order in Supabase with TO_SHIP Status & COD Payment Method
@@ -470,13 +526,6 @@ export default async function handler(req, res) {
             await supabase.rpc('deduct_product_inventory', { p_items: verifiedItems });
           } catch (deductErr) {
             console.warn('Notice: Could not deduct inventory via RPC:', deductErr.message);
-          }
-          if (promoRecord?.id) {
-            try {
-              await supabase.rpc('increment_promo_usage', { p_promo_id: promoRecord.id });
-            } catch (pErr) {
-              console.warn('[Create Order] Atomic promo usage increment warning:', pErr.message);
-            }
           }
         } catch (insertErr) {
           console.error('[Create Order] Unexpected error inserting COD order into Supabase:', insertErr.message);
@@ -533,6 +582,23 @@ export default async function handler(req, res) {
     if (!activeGateway) {
       console.error('[create-order-invoice] Missing payment gateway API keys in server environment.');
       return res.status(500).json({ error: 'Payment gateway configuration error. Please contact store support.' });
+    }
+
+    // Atomically claim limited-use promotion slot BEFORE creating external invoice to prevent concurrent double-spend
+    if (supabase && promoRecord?.id) {
+      try {
+        const { data: promoClaimed, error: promoClaimErr } = await supabase.rpc('increment_promo_usage', {
+          p_promo_id: promoRecord.id,
+        });
+        if (promoClaimErr || promoClaimed === false) {
+          return res.status(400).json({
+            error: `Promo code "${verifiedPromoCode}" is no longer available or has reached its maximum usage limit.`,
+          });
+        }
+      } catch (pErr) {
+        console.warn('[Create Order] Atomic promo usage check error:', pErr.message);
+        return res.status(400).json({ error: 'Unable to claim promotion code right now. Please try again.' });
+      }
     }
 
     const currentOrigin =
@@ -909,13 +975,6 @@ export default async function handler(req, res) {
           console.error('[Create Order] Failed to insert pending order into Supabase:', pendingInsertErr.message);
         }
         // Inventory deduction is idempotently deferred until payment is verified as PAID via webhook or verify-payment.
-        if (promoRecord?.id) {
-          try {
-            await supabase.rpc('increment_promo_usage', { p_promo_id: promoRecord.id });
-          } catch (pErr) {
-            console.warn('[Create Order] Atomic promo usage increment warning:', pErr.message);
-          }
-        }
       } catch (insertErr) {
         console.warn('Notice: Could not insert pending order into Supabase:', insertErr.message);
       }

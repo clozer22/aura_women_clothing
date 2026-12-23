@@ -66,16 +66,21 @@ const AdminCustomersTab = ({ orders = [], onExportCsv }) => {
         return;
       }
       
+      const stUpper = (o.status || '').toUpperCase();
+      if (['CANCELLED', 'RETURNED', 'REFUNDED'].includes(stUpper)) return;
+
+      const isDelivered = stUpper === 'DELIVERED';
       const isPaid = (o.payment_status || '').toUpperCase() === 'PAID' || 
-                     (o.status || '').toUpperCase() === 'COMPLETED' || 
-                     (o.status || '').toUpperCase() === 'DELIVERED';
+                     stUpper === 'COMPLETED' || 
+                     isDelivered;
       
       const amount = isPaid ? (Number(o.total_amount) || 0) : 0;
 
-      // Count total items ordered
+      // Count total items ordered (only DELIVERED items count toward VIP Rank Tier)
       const itemsCount = Array.isArray(o.items) && o.items.length > 0
         ? o.items.reduce((acc, it) => acc + (Number(it?.quantity) || 1), 0)
         : (Number(o.items_count) || 1);
+      const deliveredItemsCount = isDelivered ? itemsCount : 0;
       
       if (!map.has(email)) {
         map.set(email, {
@@ -84,6 +89,7 @@ const AdminCustomersTab = ({ orders = [], onExportCsv }) => {
           phone: o.customer_phone || 'N/A',
           totalOrders: 1,
           totalItems: itemsCount,
+          deliveredItems: deliveredItemsCount,
           totalSpent: amount,
           firstOrderDate: o.created_at,
           lastOrderDate: o.created_at,
@@ -92,6 +98,7 @@ const AdminCustomersTab = ({ orders = [], onExportCsv }) => {
         const cust = map.get(email);
         cust.totalOrders += 1;
         cust.totalItems += itemsCount;
+        cust.deliveredItems += deliveredItemsCount;
         cust.totalSpent += amount;
         if (new Date(o.created_at) < new Date(cust.firstOrderDate)) cust.firstOrderDate = o.created_at;
         if (new Date(o.created_at) > new Date(cust.lastOrderDate)) cust.lastOrderDate = o.created_at;
@@ -101,7 +108,7 @@ const AdminCustomersTab = ({ orders = [], onExportCsv }) => {
     return Array.from(map.values())
       .map(c => ({
         ...c,
-        tier: calculateCustomerTier(c.totalItems),
+        tier: calculateCustomerTier(c.deliveredItems),
       }))
       .sort((a, b) => b.totalSpent - a.totalSpent);
   }, [orders]);

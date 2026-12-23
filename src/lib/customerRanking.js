@@ -20,7 +20,7 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱50 OFF birthday privilege for AURA Muse members (One-time use)',
     discount_type: 'fixed',
     discount_value: 50,
-    min_order_value: 0,
+    min_order_value: 100,
     min_order_items: 1,
     min_historical_items: 1,
     one_time_per_user: true,
@@ -33,9 +33,9 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱30 OFF loyalty voucher for every 3-item purchase (One-time use)',
     discount_type: 'fixed',
     discount_value: 30,
-    min_order_value: 0,
+    min_order_value: 60,
     min_order_items: 3,
-    min_historical_items: 0,
+    min_historical_items: 1,
     one_time_per_user: true,
     is_active: true,
   },
@@ -48,12 +48,12 @@ export const RANK_VOUCHER_CATALOG = {
     discount_value: 50,
     min_order_value: 999,
     min_order_items: 1,
-    min_historical_items: 0,
+    min_historical_items: 1,
     one_time_per_user: true,
     is_active: true,
   },
 
-  // Tier 2: AURA Icon (6–14 items | VIP Membership)
+  // Tier 2: AURA Icon (6–15 items | VIP Membership)
   ICONBDAY100: {
     code: 'ICONBDAY100',
     tier: TIER_KEYS.ICON,
@@ -61,7 +61,7 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱100 OFF birthday privilege for AURA Icon VIP members (One-time use)',
     discount_type: 'fixed',
     discount_value: 100,
-    min_order_value: 0,
+    min_order_value: 200,
     min_order_items: 1,
     min_historical_items: 6,
     one_time_per_user: true,
@@ -74,7 +74,7 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱50 OFF loyalty voucher for every 4-item purchase (One-time use)',
     discount_type: 'fixed',
     discount_value: 50,
-    min_order_value: 0,
+    min_order_value: 100,
     min_order_items: 4,
     min_historical_items: 6,
     one_time_per_user: true,
@@ -100,7 +100,7 @@ export const RANK_VOUCHER_CATALOG = {
     description: 'Additional ₱50 OFF upon reaching 10 successfully purchased items (One-time use)',
     discount_type: 'fixed',
     discount_value: 50,
-    min_order_value: 0,
+    min_order_value: 100,
     min_order_items: 1,
     min_historical_items: 10,
     one_time_per_user: true,
@@ -115,9 +115,9 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱200 OFF birthday privilege for AURA Royal Elite members (One-time use)',
     discount_type: 'fixed',
     discount_value: 200,
-    min_order_value: 0,
+    min_order_value: 400,
     min_order_items: 1,
-    min_historical_items: 15,
+    min_historical_items: 16,
     one_time_per_user: true,
     is_active: true,
   },
@@ -128,9 +128,9 @@ export const RANK_VOUCHER_CATALOG = {
     description: '₱100 OFF loyalty voucher for 6-item purchase (One-time use)',
     discount_type: 'fixed',
     discount_value: 100,
-    min_order_value: 0,
+    min_order_value: 200,
     min_order_items: 6,
-    min_historical_items: 15,
+    min_historical_items: 16,
     one_time_per_user: true,
     is_active: true,
   },
@@ -143,20 +143,20 @@ export const RANK_VOUCHER_CATALOG = {
     discount_value: 300,
     min_order_value: 1999,
     min_order_items: 1,
-    min_historical_items: 15,
+    min_historical_items: 16,
     one_time_per_user: true,
     is_active: true,
   },
   ROYAL10ITEMS100: {
     code: 'ROYAL10ITEMS100',
     tier: TIER_KEYS.ROYAL,
-    title: '₱100 Milestone Voucher (10+ Items)',
-    description: 'Additional ₱100 OFF upon reaching 10+ purchased items (One-time use)',
+    title: '₱100 Milestone Voucher (16+ Royal Items)',
+    description: 'Additional ₱100 OFF upon reaching AURA Royal Elite status (One-time use)',
     discount_type: 'fixed',
     discount_value: 100,
-    min_order_value: 0,
+    min_order_value: 200,
     min_order_items: 1,
-    min_historical_items: 10,
+    min_historical_items: 16,
     one_time_per_user: true,
     is_active: true,
   },
@@ -292,16 +292,93 @@ export const resetCustomerTierBenefits = () => {
 };
 
 /**
- * Determine a customer's ranking tier based on total items ordered:
- * • Tier 1 (AURA Muse): 1–5 items (or 0–5 for new accounts)
- * • Tier 2 (AURA Icon): 6–14 items
- * • Tier 3 (AURA Royal): 16+ items (15+ transitions into Royal Elite)
+ * Determine a customer's ranking tier based on total DELIVERED items:
+ * • Tier 1 (AURA Muse): 1–5 delivered items (or entry display for 0–5)
+ * • Tier 2 (AURA Icon): 6–15 delivered items
+ * • Tier 3 (AURA Royal): 16+ delivered items
  */
 export const calculateCustomerTier = (totalItemsCount = 0) => {
   const count = Number(totalItemsCount) || 0;
-  if (count >= 15) return TIER_KEYS.ROYAL;
+  if (count >= 16) return TIER_KEYS.ROYAL;
   if (count >= 6) return TIER_KEYS.ICON;
   return TIER_KEYS.MUSE;
+};
+
+// Hard anti-abuse caps for all promotions, coupons, and vouchers
+export const MAX_PROMO_PERCENTAGE = 50; // Never allow > 50% off percentage codes (blocks 100% free-order exploits)
+export const MAX_PERCENTAGE_DISCOUNT_PHP = 500; // Cap percentage coupon discount at ₱500 max unless lower cap specified
+export const MAX_DISCOUNT_SUBTOTAL_RATIO = 0.5; // No discount may ever exceed 50% of item subtotal
+
+/**
+ * Only physically DELIVERED orders count toward earning VIP tiers (Muse / Icon / Royal) & item milestones.
+ * Prevents fake COD order rank-farming where an abuser places unpaid COD orders to unlock Royal vouchers.
+ */
+export const isDeliveredOrderForRank = (order) => {
+  const st = String(order?.status || '').trim().toUpperCase();
+  return st === 'DELIVERED';
+};
+
+/**
+ * Any non-cancelled / non-returned order locks a one-time promo/voucher code immediately upon placement,
+ * preventing concurrent reuse across multiple pending orders.
+ */
+export const isOrderLockingVoucher = (order) => {
+  const st = String(order?.status || '').trim().toUpperCase();
+  return !['CANCELLED', 'RETURNED', 'REFUNDED'].includes(st);
+};
+
+/**
+ * Infer required VIP tier from explicit metadata OR code prefix (`ROYAL*`, `ICON*`, `MUSE*`).
+ * Ensures custom admin codes like `ROYAL20` or `ICON15` cannot bypass tier checks.
+ */
+export const inferPromoRequiredTier = (code, explicitTier = null) => {
+  if (explicitTier && Object.values(TIER_KEYS).includes(explicitTier)) {
+    return explicitTier;
+  }
+  const upper = String(code || '').trim().toUpperCase();
+  if (upper.startsWith('ROYAL')) return TIER_KEYS.ROYAL;
+  if (upper.startsWith('ICON')) return TIER_KEYS.ICON;
+  if (upper.startsWith('MUSE')) return TIER_KEYS.MUSE;
+  return null;
+};
+
+/**
+ * Returns current calendar month (0-11) and year in Philippine Standard Time (Asia/Manila, UTC+8).
+ */
+export const getManilaMonthAndYear = (date = new Date()) => {
+  const manilaMs = date.getTime() + 8 * 60 * 60 * 1000;
+  const manilaDate = new Date(manilaMs);
+  return {
+    month: manilaDate.getUTCMonth(),
+    year: manilaDate.getUTCFullYear(),
+  };
+};
+
+/**
+ * Computes a strictly bounded PHP discount amount that can never produce free/100%-off orders.
+ */
+export const computeSafePromoDiscount = (promo, subtotal) => {
+  const cleanSubtotal = Math.max(0, Number(subtotal) || 0);
+  if (!promo || cleanSubtotal <= 0) return 0;
+
+  const rawValue = Number(promo.discount_value) || 0;
+  if (rawValue <= 0) return 0;
+
+  let rawDiscount = 0;
+  if (promo.discount_type === 'percentage') {
+    const safePct = Math.min(MAX_PROMO_PERCENTAGE, Math.max(0, rawValue));
+    rawDiscount = Math.round((cleanSubtotal * safePct) / 100);
+    const maxPhpCap =
+      Number(promo.max_discount_amount) > 0
+        ? Math.min(MAX_PERCENTAGE_DISCOUNT_PHP, Number(promo.max_discount_amount))
+        : MAX_PERCENTAGE_DISCOUNT_PHP;
+    rawDiscount = Math.min(rawDiscount, maxPhpCap);
+  } else {
+    rawDiscount = Math.round(rawValue);
+  }
+
+  const maxHalfSubtotal = Math.floor(cleanSubtotal * MAX_DISCOUNT_SUBTOTAL_RATIO);
+  return Math.max(0, Math.min(rawDiscount, maxHalfSubtotal, cleanSubtotal));
 };
 
 /**

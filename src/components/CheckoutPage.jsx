@@ -31,7 +31,13 @@ import { PRODUCTS } from '../data/products';
 import {
   RANK_VOUCHER_CATALOG,
   DEFAULT_TIER_CONFIG,
+  MAX_PROMO_PERCENTAGE,
   calculateCustomerTier,
+  isDeliveredOrderForRank,
+  isOrderLockingVoucher,
+  inferPromoRequiredTier,
+  getManilaMonthAndYear,
+  computeSafePromoDiscount,
 } from '../lib/customerRanking';
 import CustomerAuthModal from './CustomerAuthModal';
 import {
@@ -115,12 +121,16 @@ export default function CheckoutPage({
   const [isApplyingPromo, setIsApplyingPromo] = useState(false);
   const [customerHistoricalItems, setCustomerHistoricalItems] = useState(0);
   const [usedVoucherCodes, setUsedVoucherCodes] = useState([]);
+  const [hasAnyActivePastOrder, setHasAnyActivePastOrder] = useState(false);
+  const [usedBirthdayThisYear, setUsedBirthdayThisYear] = useState(false);
 
-  // Load customer's historical item count & already-used one-time vouchers
+  // Load customer's DELIVERED item count & already-used one-time vouchers
   useEffect(() => {
     if (!user) {
       setCustomerHistoricalItems(0);
       setUsedVoucherCodes([]);
+      setHasAnyActivePastOrder(false);
+      setUsedBirthdayThisYear(false);
       return;
     }
 
@@ -128,7 +138,7 @@ export default function CheckoutPage({
       try {
         let query = supabase
           .from('orders')
-          .select('id, items, promo_code, status, payment_status');
+          .select('id, items, promo_code, status, payment_status, created_at');
 
         if (user.email) {
           query = query.or(`user_id.eq.${user.id},customer_email.ilike.${user.email}`);
@@ -138,26 +148,43 @@ export default function CheckoutPage({
 
         const { data, error } = await query;
         if (!error && Array.isArray(data)) {
-          let totalItems = 0;
+          let totalDeliveredItems = 0;
+          let activeOrderCount = 0;
+          let bdayUsedCurrentYear = false;
+          const { year: currentYear } = getManilaMonthAndYear();
           const usedSet = new Set();
 
           data.forEach((ord) => {
-            const st = (ord.status || '').toUpperCase();
-            if (['CANCELLED', 'RETURNED', 'REFUNDED'].includes(st)) return;
+            if (!isOrderLockingVoucher(ord)) return;
+            activeOrderCount += 1;
 
             if (ord.promo_code) {
-              usedSet.add(String(ord.promo_code).trim().toUpperCase());
+              const codeUpper = String(ord.promo_code).trim().toUpperCase();
+              usedSet.add(codeUpper);
+              if (codeUpper.includes('BDAY')) {
+                const ordYear = ord.created_at
+                  ? getManilaMonthAndYear(new Date(ord.created_at)).year
+                  : currentYear;
+                if (ordYear === currentYear) {
+                  bdayUsedCurrentYear = true;
+                }
+              }
             }
 
-            if (Array.isArray(ord.items) && ord.items.length > 0) {
-              totalItems += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
-            } else {
-              totalItems += 1;
+            // Strictly count ONLY physically DELIVERED orders toward VIP tier & item milestones
+            if (isDeliveredOrderForRank(ord)) {
+              if (Array.isArray(ord.items) && ord.items.length > 0) {
+                totalDeliveredItems += ord.items.reduce((s, it) => s + (Number(it?.quantity) || 1), 0);
+              } else {
+                totalDeliveredItems += 1;
+              }
             }
           });
 
-          setCustomerHistoricalItems(totalItems);
+          setCustomerHistoricalItems(totalDeliveredItems);
           setUsedVoucherCodes(Array.from(usedSet));
+          setHasAnyActivePastOrder(activeOrderCount > 0);
+          setUsedBirthdayThisYear(bdayUsedCurrentYear);
         }
       } catch (e) {}
     }
@@ -524,12 +551,10 @@ export default function CheckoutPage({
     0
   );
   
-  const discountAmount = appliedPromo 
-    ? Math.round(appliedPromo.discount_type === 'percentage' 
-        ? (subtotal * Number(appliedPromo.discount_value)) / 100
-        : Number(appliedPromo.discount_value) || 0)
+  const discountAmount = appliedPromo
+    ? computeSafePromoDiscount(appliedPromo, subtotal)
     : 0;
-    
+
   const netSubtotal = Math.max(0, subtotal - discountAmount);
   const shippingDetails = calculateShippingFee({
     regionCode: formData.regionCode,
@@ -540,12 +565,33 @@ export default function CheckoutPage({
   });
   const shippingFee = selectedCheckoutItems.length > 0 ? shippingDetails.fee : 0;
   const totalAmount = netSubtotal + shippingFee;
-  const isCodEligible = totalAmount <= 1000;
+  const isCodEligible = totalAmount <= 1000 && subtotal <= 1200;
 
   const selectedTotalQty = useMemo(
     () => selectedCheckoutItems.reduce((sum, item) => sum + (Number(item.quantity) || 1), 0),
     [selectedCheckoutItems]
   );
+
+  // Automatically revoke applied voucher if customer unchecks items or drops below min spend / min item quantity
+  useEffect(() => {
+    if (!appliedPromo) return;
+    const rawVal = Number(appliedPromo.discount_value) || 0;
+    const requiredMinSpend = Math.max(
+      Number(appliedPromo.min_order_value) || 0,
+      appliedPromo.discount_type !== 'percentage' ? Math.round(rawVal * 2) : 0
+    );
+    const requiredMinQty = Number(appliedPromo.min_order_items) || 1;
+
+    if (selectedTotalQty < requiredMinQty) {
+      const removedCode = appliedPromo.code;
+      setAppliedPromo(null);
+      setPromoError(`Voucher "${removedCode}" was removed because it requires at least ${requiredMinQty} selected items.`);
+    } else if (requiredMinSpend > 0 && subtotal < requiredMinSpend) {
+      const removedCode = appliedPromo.code;
+      setAppliedPromo(null);
+      setPromoError(`Voucher "${removedCode}" was removed because it requires a minimum spend of ₱${requiredMinSpend.toLocaleString()}.`);
+    }
+  }, [appliedPromo, subtotal, selectedTotalQty]);
 
   const customerTier = useMemo(
     () => (customerHistoricalItems > 0 ? calculateCustomerTier(customerHistoricalItems) : null),
@@ -569,7 +615,7 @@ export default function CheckoutPage({
         ? { ...RANK_VOUCHER_CATALOG[cleanCode] }
         : null;
 
-      // 2. Check Supabase promotions table
+      // 2. Check Supabase promotions table (canonical preset rules cannot be weakened by DB rows)
       try {
         const { data, error } = await supabase
           .from('promotions')
@@ -577,38 +623,37 @@ export default function CheckoutPage({
           .eq('code', cleanCode)
           .maybeSingle();
         if (!error && data) {
+          const presetMeta = RANK_VOUCHER_CATALOG[cleanCode];
           promoData = {
             ...(promoData || {}),
             ...data,
-            min_order_value:
-              RANK_VOUCHER_CATALOG[cleanCode]?.min_order_value !== undefined
-                ? RANK_VOUCHER_CATALOG[cleanCode].min_order_value
-                : data.min_order_value,
-            min_order_items: RANK_VOUCHER_CATALOG[cleanCode]?.min_order_items || 1,
-            min_historical_items: RANK_VOUCHER_CATALOG[cleanCode]?.min_historical_items || 0,
+            ...(presetMeta
+              ? {
+                  discount_type: presetMeta.discount_type,
+                  discount_value: Math.min(Number(data.discount_value) || presetMeta.discount_value, presetMeta.discount_value),
+                  min_order_value: Math.max(Number(data.min_order_value) || 0, presetMeta.min_order_value || 0),
+                  min_order_items: presetMeta.min_order_items || 1,
+                  min_historical_items: presetMeta.min_historical_items || 0,
+                  tier: presetMeta.tier || null,
+                }
+              : {}),
           };
         }
       } catch (e) {}
 
-      // 3. Fallback to General Store Vouchers & Local Custom Vouchers
+      // 3. Fallback strictly to official General Store Vouchers (never trust untrusted localStorage voucher definitions)
       if (!promoData) {
         if (cleanCode === 'AURA100') {
           promoData = { code: 'AURA100', promo_type: 'voucher', discount_type: 'fixed', discount_value: 100, min_order_value: 800, is_active: true };
         } else if (cleanCode === 'WELCOME50') {
-          promoData = { code: 'WELCOME50', promo_type: 'voucher', discount_type: 'fixed', discount_value: 50, min_order_value: 500, is_active: true };
-        } else {
-          try {
-            const rawVouchers = localStorage.getItem('aura_custom_vouchers');
-            if (rawVouchers) {
-              const list = JSON.parse(rawVouchers);
-              const found = list.find((v) => v.code?.toUpperCase() === cleanCode);
-              if (found) promoData = found;
-            }
-          } catch (e) {}
+          promoData = { code: 'WELCOME50', promo_type: 'voucher', discount_type: 'fixed', discount_value: 50, min_order_value: 500, first_order_only: true, is_active: true };
         }
       }
 
       if (!promoData) throw new Error('Invalid voucher or promo code.');
+
+      promoData.tier = inferPromoRequiredTier(cleanCode, promoData.tier);
+
       if (!promoData.is_active) throw new Error('This voucher or promo code is no longer active.');
       if (promoData.expires_at && new Date(promoData.expires_at) < new Date()) {
         throw new Error('This voucher or promo code has expired.');
@@ -617,36 +662,48 @@ export default function CheckoutPage({
         throw new Error('This voucher has reached its usage limit.');
       }
 
-      // Enforce Tier / Rank Requirement (AURA Muse: 1+, AURA Icon: 6+, AURA Royal: 16+)
+      const rawVal = Number(promoData.discount_value) || 0;
+      if (rawVal <= 0 || (promoData.discount_type === 'percentage' && rawVal > MAX_PROMO_PERCENTAGE)) {
+        throw new Error(`This promo code exceeds maximum allowed discount limits (${MAX_PROMO_PERCENTAGE}%) and cannot be used.`);
+      }
+
+      if (cleanCode === 'WELCOME50' && hasAnyActivePastOrder) {
+        throw new Error('Voucher "WELCOME50" is valid exclusively for first-time customer orders.');
+      }
+
+      // Enforce Tier / Rank Requirement (AURA Muse: 1+, AURA Icon: 6+, AURA Royal: 16+ DELIVERED items)
       const tierMinMap = { 'AURA Muse': 1, 'AURA Icon': 6, 'AURA Royal': 16 };
       const requiredTierItems = promoData.tier ? (tierMinMap[promoData.tier] || 0) : 0;
       if (requiredTierItems > 0 && customerHistoricalItems < requiredTierItems) {
         throw new Error(
-          `Voucher "${cleanCode}" is exclusive to ${promoData.tier} members (${requiredTierItems}+ purchased items required; your account has ${customerHistoricalItems}).`
+          `Voucher "${cleanCode}" is exclusive to ${promoData.tier} members (${requiredTierItems}+ delivered items required; your account has ${customerHistoricalItems}).`
         );
       }
 
-      // Enforce Tier / Milestone Historical Item Requirement (strictly based on purchased items)
+      // Enforce Milestone Historical Item Requirement (strictly based on DELIVERED items)
       if (
         promoData.min_historical_items &&
         Number(promoData.min_historical_items) > 0 &&
         customerHistoricalItems < Number(promoData.min_historical_items)
       ) {
         throw new Error(
-          `Voucher "${cleanCode}" requires at least ${promoData.min_historical_items} purchased items (Your purchased items: ${customerHistoricalItems}).`
+          `Voucher "${cleanCode}" requires at least ${promoData.min_historical_items} delivered items (Your delivered items: ${customerHistoricalItems}).`
         );
       }
 
-      // Enforce Birthday Voucher Eligibility (Birthdate must be set & birth month must match current month)
+      // Enforce Birthday Voucher Eligibility (Immutable birthdate + Manila birth month + 1x per year)
       if (cleanCode.includes('BDAY')) {
+        if (usedBirthdayThisYear) {
+          throw new Error('You have already redeemed a Birthday Voucher this year (limit 1 per year).');
+        }
         if (!profile?.birthdate) {
           throw new Error(
             `Please set your birthdate in your Profile first to claim Birthday Voucher "${cleanCode}" (one-time setup).`
           );
         }
-        const birthMonth = new Date(`${profile.birthdate}T00:00:00`).getMonth();
-        const currentMonth = new Date().getMonth();
-        if (birthMonth !== currentMonth) {
+        const birthMonth = new Date(`${profile.birthdate}T00:00:00Z`).getUTCMonth();
+        const { month: currentMonth } = getManilaMonthAndYear();
+        if (Number.isNaN(birthMonth) || birthMonth !== currentMonth) {
           throw new Error(
             `Birthday Voucher "${cleanCode}" can only be redeemed during your birth month.`
           );
@@ -664,9 +721,13 @@ export default function CheckoutPage({
         );
       }
 
-      // Enforce Minimum Spend Requirement (₱999 for MUSE50, ₱1,299 for ICON100, ₱1,999 for ROYAL300)
-      if (promoData.min_order_value && Number(promoData.min_order_value) > 0 && subtotal < Number(promoData.min_order_value)) {
-        throw new Error(`Minimum spend of ₱${Number(promoData.min_order_value).toLocaleString()} required for "${cleanCode}".`);
+      // Enforce Minimum Spend Requirement (at least 2x fixed voucher value)
+      const effectiveMinSpend = Math.max(
+        Number(promoData.min_order_value) || 0,
+        promoData.discount_type !== 'percentage' ? Math.round(rawVal * 2) : 0
+      );
+      if (effectiveMinSpend > 0 && subtotal < effectiveMinSpend) {
+        throw new Error(`Minimum item spend of ₱${effectiveMinSpend.toLocaleString()} required for "${cleanCode}".`);
       }
 
       setAppliedPromo(promoData);
@@ -814,9 +875,9 @@ export default function CheckoutPage({
     setIsProcessingOrder(true);
     setPaymentError(null);
 
-    // Enforce 1,000 PHP limit for COD
-    if (paymentMethod === 'COD' && totalAmount > 1000) {
-      setPaymentError('Cash on Delivery (COD) is strictly available for orders with a total of ₱1,000 or below.');
+    // Enforce 1,000 PHP total & 1,200 PHP pre-discount basket limit for COD
+    if (paymentMethod === 'COD' && (totalAmount > 1000 || subtotal > 1200)) {
+      setPaymentError('Cash on Delivery (COD) is strictly available for orders up to ₱1,000 total (max ₱1,200 pre-discount basket).');
       setIsProcessingOrder(false);
       return;
     }

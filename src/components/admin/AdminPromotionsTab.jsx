@@ -81,13 +81,9 @@ const AdminPromotionsTab = () => {
         .order('created_at', { ascending: false });
       
       if (!error && Array.isArray(data)) {
-        // Merge Supabase entries with local vouchers
-        const codeMap = new Map();
-        localList.forEach(v => codeMap.set(v.code.toUpperCase(), v));
-        data.forEach(p => codeMap.set(p.code.toUpperCase(), p));
-        const merged = Array.from(codeMap.values());
-        setPromotions(merged);
-        saveLocalVouchers(merged);
+        // Authoritative list strictly from Supabase (purges deleted test/100% local cache entries)
+        setPromotions(data);
+        saveLocalVouchers(data);
       } else {
         setPromotions(localList);
       }
@@ -126,31 +122,51 @@ const AdminPromotionsTab = () => {
     try {
       const code = newPromo.code.toUpperCase().trim();
       if (!code) throw new Error("Code is required");
-      
+      if (!/^[A-Z0-9._-]+$/.test(code)) {
+        throw new Error("Code may only contain letters, numbers, dots, underscores, and hyphens.");
+      }
+
+      const discVal = parseFloat(newPromo.discount_value);
+      if (Number.isNaN(discVal) || discVal <= 0) {
+        throw new Error("Discount value must be greater than 0.");
+      }
+      if (newPromo.discount_type === 'percentage' && discVal > 50) {
+        throw new Error("Security limit: Percentage discounts cannot exceed 50% OFF (prevents free-order abuse).");
+      }
+      if (newPromo.discount_type === 'fixed' && discVal > 1000) {
+        throw new Error("Security limit: Fixed PHP vouchers cannot exceed ₱1,000 OFF.");
+      }
+
+      const rawMinOrder = parseFloat(newPromo.min_order_value) || 0;
+      const enforcedMinOrder =
+        newPromo.discount_type === 'fixed'
+          ? Math.max(rawMinOrder, Math.round(discVal * 2))
+          : Math.max(rawMinOrder, 300);
+
       const payload = {
-        id: `voucher-${Date.now()}`,
         code,
-        promo_type: newPromo.promo_type,
         discount_type: newPromo.discount_type,
-        discount_value: parseFloat(newPromo.discount_value),
-        usage_limit: newPromo.usage_limit ? parseInt(newPromo.usage_limit) : null,
-        min_order_value: parseFloat(newPromo.min_order_value) || 0,
+        discount_value: discVal,
+        usage_limit: newPromo.usage_limit ? parseInt(newPromo.usage_limit, 10) : null,
+        min_order_value: enforcedMinOrder,
         expires_at: newPromo.expires_at ? new Date(newPromo.expires_at).toISOString() : null,
         times_used: 0,
         is_active: true,
         created_at: new Date().toISOString()
       };
 
-      // Try inserting into Supabase
-      try {
-        await supabase.from('promotions').upsert([payload]);
-      } catch (err) {
-        console.warn('Supabase promotion upsert fallback to local:', err);
+      const { data: savedRows, error: saveErr } = await supabase
+        .from('promotions')
+        .upsert([payload], { onConflict: 'code' })
+        .select('*');
+
+      if (saveErr) {
+        throw new Error(saveErr.message || 'Failed to save promotion to database.');
       }
 
-      // Always save to local cache for instant availability
-      const existing = getLocalVouchers();
-      const updated = [payload, ...existing.filter(p => p.code.toUpperCase() !== code)];
+      const savedPromo = savedRows?.[0] || payload;
+      const existing = promotions.filter(p => p.code.toUpperCase() !== code);
+      const updated = [savedPromo, ...existing];
       saveLocalVouchers(updated);
       setPromotions(updated);
 
@@ -335,8 +351,10 @@ const AdminPromotionsTab = () => {
               </select>
             </div>
             <div>
-              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Discount Value</label>
-              <input required type="number" min="1" step="any" value={newPromo.discount_value} onChange={e => setNewPromo({...newPromo, discount_value: e.target.value})} placeholder={newPromo.discount_type === 'percentage' ? 'e.g. 15' : 'e.g. 100'} className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-bold" />
+              <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                Discount Value {newPromo.discount_type === 'percentage' ? '(Max 50%)' : '(Max ₱1,000)'}
+              </label>
+              <input required type="number" min="1" max={newPromo.discount_type === 'percentage' ? '50' : '1000'} step="any" value={newPromo.discount_value} onChange={e => setNewPromo({...newPromo, discount_value: e.target.value})} placeholder={newPromo.discount_type === 'percentage' ? 'e.g. 15 (max 50)' : 'e.g. 100'} className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-bold" />
             </div>
             <div>
               <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Min. Order Value (₱)</label>
