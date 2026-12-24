@@ -240,7 +240,93 @@ export function normalizeJtAddress(rawProv, rawCity, rawArea) {
   if (!city) city = 'MAKATI';
   if (!area) area = 'BEL-AIR';
 
+  // J&T PH geographic tree uses hyphens for province & city names (e.g. "GENERAL-TRIAS", "AGUSAN-DEL-NORTE")
+  prov = prov.replace(/\s+/g, '-');
+  city = city.replace(/\s+/g, '-');
+
   return { prov, city, area };
+}
+
+// ---- Live J&T Philippines area tree resolver (official names used by Open API validation) ----
+const JT_AREA_API = 'https://ylofficialjw.jtexpress.ph/website/base/info/area';
+const jtAreaCache = new Map();
+
+async function fetchJtAreaChildren(parentId = null) {
+  const key = String(parentId ?? 'root');
+  if (jtAreaCache.has(key)) return jtAreaCache.get(key);
+  const qs = `countryCode=PH&size=1000&current=1${parentId ? `&parentId=${parentId}` : ''}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${JT_AREA_API}?${qs}`, { signal: controller.signal });
+    const json = await res.json();
+    const records = Array.isArray(json?.data?.records) ? json.data.records : [];
+    if (records.length) jtAreaCache.set(key, records);
+    return records;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const simplifyGeo = (s) =>
+  String(s || '')
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\(.*?\)/g, ' ')
+    .replace(/\b(CITY OF|CITY|MUNICIPALITY OF|MUNICIPALITY|PROVINCE OF|BARANGAY|BRGY|BGY|POBLACION|POB)\b\.?/g, ' ')
+    .replace(/\bSTO\b\.?/g, 'SANTO')
+    .replace(/\bSTA\b\.?/g, 'SANTA')
+    .replace(/\bGEN\b\.?/g, 'GENERAL')
+    .replace(/[^A-Z0-9]+/g, '');
+
+function pickJtMatch(records, rawName) {
+  const target = simplifyGeo(rawName);
+  if (!target || !records.length) return null;
+  return (
+    records.find((r) => simplifyGeo(r.nativeName) === target) ||
+    records.find((r) => {
+      const n = simplifyGeo(r.nativeName);
+      return n && (n.startsWith(target) || target.startsWith(n));
+    }) ||
+    records.find((r) => {
+      const n = simplifyGeo(r.nativeName);
+      return n && (n.includes(target) || target.includes(n));
+    }) ||
+    null
+  );
+}
+
+/**
+ * Resolve province / city / barangay to the EXACT names in J&T's PH geographic tree.
+ * Falls back to normalizeJtAddress() output if the lookup service is unreachable.
+ */
+export async function resolveJtAddress(rawProv, rawCity, rawArea) {
+  const fallback = normalizeJtAddress(rawProv, rawCity, rawArea);
+  try {
+    const provinces = await fetchJtAreaChildren(null);
+    const isNcr = /METRO|NCR|NATIONAL CAPITAL/i.test(String(rawProv || ''));
+    const prov = isNcr
+      ? provinces.find((p) => /MANILA/.test(p.nativeName)) || pickJtMatch(provinces, 'METRO MANILA')
+      : pickJtMatch(provinces, rawProv);
+    if (!prov) return fallback;
+
+    const cities = await fetchJtAreaChildren(prov.id);
+    const city = pickJtMatch(cities, rawCity);
+    if (!city) return { ...fallback, prov: prov.nativeName };
+
+    const areas = await fetchJtAreaChildren(city.id);
+    const area = pickJtMatch(areas, rawArea) || areas[0];
+
+    return {
+      prov: prov.nativeName,
+      city: city.nativeName,
+      area: area?.nativeName || fallback.area,
+    };
+  } catch (err) {
+    console.warn('[J&T Address] Live area resolver unavailable, using normalized fallback:', err.message);
+    return fallback;
+  }
 }
 
 /**
@@ -280,13 +366,13 @@ export async function createJtOrder(order, options = {}) {
     config.privateKey
   );
 
-  const senderAddr = normalizeJtAddress(
+  const senderAddr = await resolveJtAddress(
     process.env.AURA_DISPATCH_SENDER_PROV || (config.isTestMode ? 'METRO-MANILA' : 'CAVITE'),
-    process.env.AURA_DISPATCH_SENDER_CITY || (config.isTestMode ? 'MAKATI' : 'GENERAL TRIAS'),
+    process.env.AURA_DISPATCH_SENDER_CITY || (config.isTestMode ? 'MAKATI' : 'GENERAL-TRIAS'),
     process.env.AURA_DISPATCH_SENDER_AREA || (config.isTestMode ? 'BEL-AIR' : 'BICLATAN')
   );
 
-  const receiverAddr = normalizeJtAddress(
+  const receiverAddr = await resolveJtAddress(
     shippingAddress.province || shippingAddress.region,
     shippingAddress.city,
     shippingAddress.barangay
